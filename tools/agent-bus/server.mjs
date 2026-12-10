@@ -703,9 +703,14 @@ function briefText(state, root) {
     const t = String(s ?? "").replace(/\s+/g, " ").trim();
     return t.length > BRIEF_LINE ? t.slice(0, BRIEF_LINE - 1) + "…" : t;
   };
-  const cutoff = Date.now() - 60 * 60 * 1000;
+  // A live pid alone is not enough here: Windows recycles pids, so a session
+  // last seen in September read as active in December. A running process
+  // only extends "active" to half a day past its last bus call.
+  const seen = (a) => Date.parse(a.lastSeen ?? 0);
+  const hourAgo = Date.now() - 60 * 60 * 1000;
+  const halfDayAgo = Date.now() - 12 * 60 * 60 * 1000;
   const live = Object.entries(state.agents ?? {})
-    .filter(([, a]) => Date.parse(a.lastSeen ?? 0) >= cutoff || agentRunning(a));
+    .filter(([, a]) => seen(a) >= hourAgo || (seen(a) >= halfDayAgo && agentRunning(a)));
   const lock = state.lock && Date.parse(state.lock.expiresAt ?? 0) > Date.now() ? state.lock : null;
   const blocks = (state.blocks ?? []).filter((b) => b.status === "open");
   const recent = Object.entries(state.board ?? {})
