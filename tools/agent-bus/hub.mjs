@@ -995,6 +995,12 @@ function renderStatusHtml(state, opts = {}) {
   // This space's transcripts: the hub's own project on the hub page, the app's
   // project on an app page — the panels below render on both.
   const tokens = readSessions({ root: own ? PROJECT_ROOT : opts.proj.root });
+  // An empty panel must say WHERE it looked (problem/transcripts-keyed-to-start-dir):
+  // Claude Code files a transcript under the folder the session was STARTED
+  // in, so "nothing measured" is only diagnosable with the folder named.
+  const lookedIn = tokens.dir
+    ? ` Looked in <code>${escAll(tokens.dir)}</code>; Claude Code files each session under the folder it was started in.`
+    : "";
   const M = (n) => (n / 1e6).toFixed(1) + "M";
   const K = (n) => Math.round(n / 1000).toLocaleString() + "k";
   const shortAgo = (ms) => {
@@ -1077,7 +1083,7 @@ function renderStatusHtml(state, opts = {}) {
   let costHtml;
   if (tokens.missing || !tokens.totals || !tokens.totals.turns) {
     costHtml = `<p class="mut">No Claude Code transcripts for this project yet, so
-      there is nothing measured to show. This panel fills in on its own.</p>`;
+      there is nothing measured to show. This panel fills in on its own.${lookedIn}</p>`;
   } else {
     const T = tokens.totals;
     const all = T.read + T.write + T.input + T.output || 1;
@@ -1342,7 +1348,7 @@ ${costHtml}
     tokens.missing || !tokens.totals
       ? `<p class="mut">No Claude Code transcripts for this project yet — the
     count starts as sessions happen, and nothing is estimated to fill the
-    blank.</p>`
+    blank.${lookedIn}</p>`
       : compactionBySession.length
         ? `<table class="tw" style="margin-top:8px">
     <tr><th>session</th><th class="num">compactions</th><th class="num">saved</th></tr>
@@ -1373,7 +1379,7 @@ ${costHtml}
     ${sessionRows.join("")}</table>`
       : `<p class="mut">No Claude Code sessions measured for this project yet —
     the list fills in from the local transcripts as sessions happen, and
-    nothing is estimated to fill the blank.</p>`
+    nothing is estimated to fill the blank.${lookedIn}</p>`
   }
 </div>
 

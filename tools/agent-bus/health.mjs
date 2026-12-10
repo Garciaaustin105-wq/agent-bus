@@ -90,6 +90,10 @@ export function checkHealth(state, { now = Date.now() } = {}) {
   // finding just makes the wait visible somewhere its owner looks.
   for (const t of state.tasks ?? []) {
     if (t.status !== "draft") continue;
+    // A person who answered "changes" HAS acted: the draft stays on record,
+    // but it is no longer waiting on anyone. Without this a refused draft
+    // was flagged forever — there was no way to answer the finding.
+    if (t.reviews?.at(-1)?.verdict === "changes") continue;
     if (ageOf(t.doneAt ?? t.at) > DRAFT_PENDING_MS) {
       findings.push({
         kind: "draft-pending",

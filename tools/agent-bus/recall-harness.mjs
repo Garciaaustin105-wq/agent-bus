@@ -480,6 +480,21 @@ check("an-aged-draft-is-a-draft-pending-finding", () => {
   assert.equal(findings[0].subject, "td1");
 });
 
+check("a-draft-answered-with-changes-is-not-pending", () => {
+  const NOW = Date.now();
+  const old = new Date(NOW - beyond(DRAFT_PENDING_MS)).toISOString();
+  const state = {
+    tasks: [
+      { id: "td2", lane: "local", status: "draft", at: old, doneAt: old,
+        reviews: [{ verdict: "changes", by: "austin", notes: "already fixed", at: old }] },
+      { id: "td3", lane: "local", status: "draft", at: old, doneAt: old,
+        reviews: [{ verdict: "changes", by: "austin", at: old }, { verdict: "approve", by: "x", at: old }] },
+    ],
+  };
+  const findings = checkHealth(state, { now: NOW }).filter((f) => f.kind === "draft-pending");
+  assert.deepEqual(findings.map((f) => f.subject), ["td3"], "only the draft whose LATEST verdict is not changes is still pending");
+});
+
 check("an-untaken-handoff-is-an-untaken-handoff-finding", () => {
   const NOW = Date.now();
   const state = {
