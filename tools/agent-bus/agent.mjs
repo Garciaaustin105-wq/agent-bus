@@ -183,11 +183,15 @@ export function findFixes(message, index, { limit = 3, minScore = 2 } = {}) {
 // cost of a miss is an agent stalled with no answer.
 // Word-boundary prefixes, precompiled: a bare substring match put "lock"
 // inside "unlocks" and mis-filed a registry answer as a status question.
-const BLOCK_RE = /\b(block|stall|denied|refus|stuck|failing|failed|cannot|can't|can´t|unblock|error|outage|down)/;
+// "down" is a whole word: as a prefix it filed "download the file" and
+// "downstream" as block reports.
+const BLOCK_RE = /\b(block|stall|denied|refus|stuck|failing|failed|cannot|can't|unblock|error|outage|down\b)/;
 const STATUS_RE = /\b(status|next|handoff|who|lock|claim|board)/;
 
 export function classify(text) {
-  const lower = String(text).toLowerCase();
+  // Curly and accent apostrophes are folded to a plain one, so "can’t" from
+  // a model or phone keyboard reads the same as "can't".
+  const lower = String(text).toLowerCase().replace(/[\u2018\u2019\u00b4\u0060]/g, "'");
   // Block first: a status question is mis-answered politely, but a block
   // report mis-routed to a status dump leaves the agent stalled with no
   // fix. "the lock was refused" is a block even though it says "lock".
@@ -230,7 +234,9 @@ export function fixReply(message, index) {
  */
 export function statusAnswer(state) {
   const ago = (iso) => {
-    const secs = Math.max(0, Math.round((Date.now() - Date.parse(iso ?? 0)) / 1000));
+    // A missing timestamp used to parse as 1970 and print "~500000h ago".
+    if (!Number.isFinite(Date.parse(iso))) return "unknown";
+    const secs = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
     if (secs < 60) return `${secs}s ago`;
     if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
     return `${Math.round(secs / 3600)}h ago`;

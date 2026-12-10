@@ -33,6 +33,11 @@ const ONE = (ms) => (ms >= 2 * 86400000 ? `${Math.round(ms / 86400000)} days` : 
 export function checkHealth(state, { now = Date.now() } = {}) {
   const findings = [];
   const ageOf = (iso) => now - Date.parse(iso);
+  // A record with no readable timestamp used to pass every check: the age
+  // came out NaN and NaN > limit is false, so the oldest, most broken
+  // records were the ones never flagged. Missing is reported, not skipped.
+  const undated = (iso) => !Number.isFinite(Date.parse(iso));
+  const NO_DATE = "has no readable timestamp, so how long it has waited is unknown";
 
   // STALE RUNNER — a task wearing "running" over a session nobody is in.
   // The pid check answers "does the process exist"; this asks the question
@@ -58,14 +63,15 @@ export function checkHealth(state, { now = Date.now() } = {}) {
       // No session record left: pruned (an hour cold, non-running process) or
       // a worker that never registered. Judge by how long the task has been
       // wearing "running" — the honest thing the record still proves.
-      const heldFor = ageOf(t.startedAt ?? t.at);
-      if (heldFor > STALE_RUNNER_MS) {
+      const since = t.startedAt ?? t.at;
+      const heldFor = ageOf(since);
+      if (undated(since) || heldFor > STALE_RUNNER_MS) {
         findings.push({
           kind: "stale-runner",
           subject: t.id,
           detail:
             `task ${t.id} reads running but its runner${t.runner ? ` (${t.runner})` : ""} is no longer on the bus — ` +
-            `the task has been claimed for ${Math.round(heldFor / 3600000)}h.`,
+            (undated(since) ? `and the task ${NO_DATE}.` : `the task has been claimed for ${Math.round(heldFor / 3600000)}h.`),
         });
       }
     }
@@ -76,11 +82,13 @@ export function checkHealth(state, { now = Date.now() } = {}) {
   // typo'd one, and either way the board should say it out loud.
   for (const t of state.tasks ?? []) {
     if (t.status !== "queued") continue;
-    if (ageOf(t.at) > QUEUED_BACKLOG_MS) {
+    if (undated(t.at) || ageOf(t.at) > QUEUED_BACKLOG_MS) {
       findings.push({
         kind: "queued-backlog",
         subject: t.id,
-        detail: `task ${t.id} (${t.lane}) has been queued for over ${ONE(QUEUED_BACKLOG_MS)} — no runner picked it up.`,
+        detail: undated(t.at)
+          ? `task ${t.id} (${t.lane}) is queued but ${NO_DATE}.`
+          : `task ${t.id} (${t.lane}) has been queued for over ${ONE(QUEUED_BACKLOG_MS)} — no runner picked it up.`,
       });
     }
   }
@@ -94,11 +102,14 @@ export function checkHealth(state, { now = Date.now() } = {}) {
     // but it is no longer waiting on anyone. Without this a refused draft
     // was flagged forever — there was no way to answer the finding.
     if (t.reviews?.at(-1)?.verdict === "changes") continue;
-    if (ageOf(t.doneAt ?? t.at) > DRAFT_PENDING_MS) {
+    const draftedAt = t.doneAt ?? t.at;
+    if (undated(draftedAt) || ageOf(draftedAt) > DRAFT_PENDING_MS) {
       findings.push({
         kind: "draft-pending",
         subject: t.id,
-        detail: `task ${t.id} has sat as a draft awaiting a human apply for over ${ONE(DRAFT_PENDING_MS)}.`,
+        detail: undated(draftedAt)
+          ? `task ${t.id} is a draft awaiting a human apply and ${NO_DATE}.`
+          : `task ${t.id} has sat as a draft awaiting a human apply for over ${ONE(DRAFT_PENDING_MS)}.`,
       });
     }
   }
@@ -107,11 +118,13 @@ export function checkHealth(state, { now = Date.now() } = {}) {
   // comment). Once it has idled two days the rumor is also quietly rotting.
   for (const [key, v] of Object.entries(state.board ?? {})) {
     if (v.kind !== "handoff") continue;
-    if (!(v.taken ?? []).length && ageOf(v.at) > UNTAKEN_HANDOFF_MS) {
+    if (!(v.taken ?? []).length && (undated(v.at) || ageOf(v.at) > UNTAKEN_HANDOFF_MS)) {
       findings.push({
         kind: "untaken-handoff",
         subject: key,
-        detail: `handoff "${key}" set ${v.at} by ${v.by} has no taken chain after over ${ONE(UNTAKEN_HANDOFF_MS)}.`,
+        detail: undated(v.at)
+          ? `handoff "${key}" by ${v.by} has no taken chain and ${NO_DATE}.`
+          : `handoff "${key}" set ${v.at} by ${v.by} has no taken chain after over ${ONE(UNTAKEN_HANDOFF_MS)}.`,
       });
     }
   }
@@ -121,11 +134,13 @@ export function checkHealth(state, { now = Date.now() } = {}) {
   // silently or nobody came back to unblock; the record should say so.
   for (const b of state.blocks ?? []) {
     if (b.status !== "open") continue;
-    if (ageOf(b.at) > OPEN_BLOCK_MS) {
+    if (undated(b.at) || ageOf(b.at) > OPEN_BLOCK_MS) {
       findings.push({
         kind: "open-block",
         subject: b.id,
-        detail: `block ${b.id} (${b.by}: ${b.what}) has been OPEN for over ${ONE(OPEN_BLOCK_MS)} — the match found nobody.`,
+        detail: undated(b.at)
+          ? `block ${b.id} (${b.by}: ${b.what}) is OPEN and ${NO_DATE}.`
+          : `block ${b.id} (${b.by}: ${b.what}) has been OPEN for over ${ONE(OPEN_BLOCK_MS)} — the match found nobody.`,
       });
     }
   }

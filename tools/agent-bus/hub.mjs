@@ -140,6 +140,7 @@ const unmetDepsOf = (state, task) =>
 
 const agoStr = (iso) => {
   if (!iso) return "";
+  if (!Number.isFinite(Date.parse(iso))) return "unknown";
   const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
   if (s < 60) return `${s}s ago`;
   if (s < 3600) return `${Math.round(s / 60)}m ago`;
@@ -621,6 +622,7 @@ function renderStatusHtml(state, opts = {}) {
   // tree, so "free" needs its own context or it reads as "nothing is going on".
   const runningTasks = (state.tasks ?? []).filter((t) => t.status === "running").length;
   const ago = (iso) => {
+    if (!Number.isFinite(Date.parse(iso))) return "unknown";
     const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
     if (s < 60) return `${s}s ago`;
     if (s < 3600) return `${Math.round(s / 60)}m ago`;
@@ -630,6 +632,7 @@ function renderStatusHtml(state, opts = {}) {
   // one: "3m 17s", not "3m ago". Running tasks render with it.
   const elapsed = (iso) => {
     if (!iso) return "";
+    if (!Number.isFinite(Date.parse(iso))) return "unknown";
     const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
     if (s < 60) return `${s}s`;
     if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
@@ -801,7 +804,7 @@ function renderStatusHtml(state, opts = {}) {
           const quiet = !running && now - Date.parse(a.lastSeen ?? 0) > 120_000;
           return `<div class="card${quiet ? " quiet" : ""}">
       <div class="row"><span class="dot"></span><b>${esc(name)}</b>${badge}
-        <span class="mut">${esc(ago(a.lastSeen ?? new Date(0).toISOString()))}</span></div>
+        <span class="mut">${esc(ago(a.lastSeen ?? a.registeredAt))}</span></div>
       <p class="lane">${esc(a.lane || "no lane stated")}</p>
       ${space ? `<p class="mut">in <a href="/?p=${encodeURIComponent(space)}">${esc(space)}</a></p>` : ""}
       ${isLegacyRegistration(a) ? legacyServerHtml(root) : ""}
@@ -1654,6 +1657,7 @@ function taskPageHtml(id, flash, proj) {
 
     const ago = (iso) => {
       if (!iso) return "";
+      if (!Number.isFinite(Date.parse(iso))) return "unknown";
       const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
       if (s < 60) return `${s}s ago`;
       if (s < 3600) return `${Math.round(s / 60)}m ago`;
@@ -1661,6 +1665,7 @@ function taskPageHtml(id, flash, proj) {
     };
     const elapsed = (iso) => {
       if (!iso) return "";
+      if (!Number.isFinite(Date.parse(iso))) return "unknown";
       const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
       if (s < 60) return `${s}s`;
       if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
@@ -1934,6 +1939,7 @@ function handoffPageHtml(key, flash, proj, hIdx = null) {
     pruneAgents(state);
     const ago = (iso) => {
       if (!iso) return "";
+      if (!Number.isFinite(Date.parse(iso))) return "unknown";
       const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
       if (s < 60) return `${s}s ago`;
       if (s < 3600) return `${Math.round(s / 60)}m ago`;
@@ -2087,6 +2093,7 @@ function historyPageHtml(key, flash, proj) {
     pruneAgents(state);
     const ago = (iso) => {
       if (!iso) return "";
+      if (!Number.isFinite(Date.parse(iso))) return "unknown";
       const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
       if (s < 60) return `${s}s ago`;
       if (s < 3600) return `${Math.round(s / 60)}m ago`;

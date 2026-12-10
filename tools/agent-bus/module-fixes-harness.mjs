@@ -9,6 +9,8 @@ import { buildLesson } from "./lessons.mjs";
 import { pruneBlocks } from "./blockers.mjs";
 import { recommendRunner, pickForRole } from "./routing.mjs";
 import { parseJudgeScore, pruneSuggestions } from "./bench.mjs";
+import { classify, statusAnswer } from "./agent.mjs";
+import { checkHealth } from "./health.mjs";
 
 let pass = 0;
 const fails = [];
@@ -97,6 +99,44 @@ check("the delete suggestion states the loser's speed as a fraction of the winne
     { id: "lose", quality: 5, speed: 50 },
   ]);
   assert.match(out[0].reason, /only 0\.5× the winner's speed/, out[0].reason);
+});
+
+check("a curly apostrophe still reads as a block report", () => {
+  assert.equal(classify("I can\u2019t push, the tree is claimed"), "block");
+  assert.equal(classify("I can\u00b4t reach the hub"), "block");
+});
+
+check('"download" and "downstream" are not block reports; "is down" is', () => {
+  assert.equal(classify("download the file and thanks"), "other");
+  assert.equal(classify("downstream looks fine"), "other");
+  assert.equal(classify("the api is down"), "block");
+});
+
+check("a missing timestamp reads as unknown, not ~500000h ago", () => {
+  const out = statusAnswer({ agents: { old: { lane: "x" } }, board: {}, tasks: [] });
+  assert.doesNotMatch(out, /\d{4,}h ago/, out);
+});
+
+check("health flags records that have no timestamp instead of skipping them", () => {
+  const f = checkHealth({
+    agents: {},
+    tasks: [
+      { id: "t1", status: "running", runner: "gone" },
+      { id: "t2", status: "queued", lane: "local" },
+      { id: "t3", status: "draft" },
+    ],
+    board: { h: { kind: "handoff", by: "a", value: "v" } },
+    blocks: [{ id: "b1", status: "open", by: "a", what: "w" }],
+  });
+  const kinds = f.map((x) => `${x.kind}:${x.subject}`).sort();
+  assert.deepEqual(kinds, [
+    "draft-pending:t3",
+    "open-block:b1",
+    "queued-backlog:t2",
+    "stale-runner:t1",
+    "untaken-handoff:h",
+  ]);
+  for (const x of f) assert.match(x.detail, /no readable timestamp/, x.detail);
 });
 
 console.log(`\n${pass} passed, ${fails.length} failed`);

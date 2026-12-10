@@ -138,6 +138,68 @@ check("an unparseable lock is treated as dead only when stale", () => {
   });
 }
 
+check("a breaker that died mid-break does not wedge the lock", () => {
+  // Stale state lock AND a leftover break lock from a crashed breaker: the
+  // break lock is cleared once it is a second old, then the stale lock goes.
+  const BREAK = path.join(stateDir, ".lock-break");
+  fs.writeFileSync(LOCK, `${deadPid}:someother`);
+  fs.writeFileSync(BREAK, "");
+  const past = Date.now() - 11_000;
+  fs.utimesSync(LOCK, past / 1000, past / 1000);
+  fs.utimesSync(BREAK, past / 1000, past / 1000);
+  const r = board();
+  assert.equal(r.status, 0, `board failed: ${r.stderr}`);
+  assert.ok(!fs.existsSync(LOCK), "the stale lock was broken");
+  assert.ok(!fs.existsSync(BREAK), "the dead breaker's leftover was cleared");
+});
+
+check("a stale lock is not broken while another process is breaking it", () => {
+  // The lock IS stale (dead holder, old). But a live breaker holds the break
+  // lock (a child keeps it fresh), so this process must not unlink: before
+  // the fix it unlinked at once and walked in beside the other breaker.
+  const BREAK = path.join(stateDir, ".lock-break");
+  fs.writeFileSync(LOCK, `${deadPid}:someother`);
+  const past = Date.now() - 11_000;
+  fs.utimesSync(LOCK, past / 1000, past / 1000);
+  fs.writeFileSync(BREAK, "");
+  const toucher = spawn(process.execPath, [
+    "-e",
+    `const fs=require("fs");setInterval(()=>{try{const t=Date.now()/1000;fs.utimesSync(${JSON.stringify(BREAK)},t,t)}catch{}},100)`,
+  ]);
+  try {
+    const r = board();
+    assert.ok(r.status !== 0, "the stale lock was broken during someone else's break");
+    assert.ok(fs.existsSync(LOCK), "the lock was left for the breaker that holds the break lock");
+  } finally {
+    toucher.kill();
+    fs.rmSync(LOCK, { force: true });
+    fs.rmSync(BREAK, { force: true });
+  }
+});
+
+check("a one-shot command under a live session's name keeps that session's pid", () => {
+  const statePath = path.join(stateDir, "state.json");
+  const st = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const now = new Date().toISOString();
+  st.agents = {
+    live: { sessionKey: "k1", lane: "x", pid: sleeperPid, host: os.hostname(), registeredAt: now, lastSeen: now },
+    gone: { sessionKey: "k2", lane: "y", pid: deadPid, host: os.hostname(), registeredAt: now, lastSeen: now },
+  };
+  fs.writeFileSync(statePath, JSON.stringify(st));
+  for (const name of ["live", "gone"]) {
+    const r = spawnSync(process.execPath, [SERVER, "note", `k-${name}`, "v"], {
+      env: { ...process.env, AGENT_BUS_PROJECT: HOME, AGENT_BUS_NAME: name },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(r.status, 0, r.stderr);
+  }
+  const after = JSON.parse(fs.readFileSync(statePath, "utf8")).agents;
+  assert.equal(after.live.pid, sleeperPid, "the live session's pid was overwritten");
+  assert.equal(after.live.lane, "x");
+  assert.notEqual(after.gone.pid, deadPid, "a dead session's record is still taken over");
+});
+
 sleeper.kill();
 fs.rmSync(HOME, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);

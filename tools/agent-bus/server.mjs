@@ -171,6 +171,8 @@ function stateDir() {
 const DIR = stateDir();
 const STATE = path.join(DIR, "state.json");
 const LOCK = path.join(DIR, ".lock");
+const BREAK_LOCK = path.join(DIR, ".lock-break");
+const BREAK_STALE_MS = 1_000;
 
 // §6 — the registry of apps this bus serves, read-only for rendering and
 // write-serialized through withState (the same lock the state file uses).
@@ -269,6 +271,56 @@ const TRANSIENT_LOCK_OPEN_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
  * update. The failure the lock exists to prevent, reintroduced by its own
  * cleanup path.
  */
+/** True when the state lock is old and its holder is dead, or very old. */
+function lockLooksStale() {
+  try {
+    const lockText = fs.readFileSync(LOCK, "utf8");
+    const sep = lockText.indexOf(":");
+    const holderPid = sep >= 0 ? Number.parseInt(lockText.slice(0, sep), 10) : Number.NaN;
+    const age = Date.now() - fs.statSync(LOCK).mtimeMs;
+    return (age > LOCK_STALE_MS && !holderAlive({ holderPid })) || age > LOCK_STALE_MS * 6;
+  } catch {
+    return false; // someone else just removed it; the caller retries
+  }
+}
+
+/**
+ * Break a stale state lock, one breaker at a time. Without this, two
+ * processes can both judge the same dead lock stale: A unlinks it and takes
+ * a fresh one, then B -- acting on its earlier, now-wrong judgement --
+ * unlinks A's LIVE lock and two writers are in. The breaker takes BREAK_LOCK
+ * (an exclusive create), judges the lock again while holding it, and only
+ * then unlinks. A breaker that died mid-break leaves BREAK_LOCK behind; it
+ * is cleared after a second, since a break takes microseconds.
+ */
+function breakStaleLock() {
+  let fd;
+  try {
+    fd = fs.openSync(BREAK_LOCK, "wx");
+  } catch {
+    try {
+      if (Date.now() - fs.statSync(BREAK_LOCK).mtimeMs > BREAK_STALE_MS) fs.unlinkSync(BREAK_LOCK);
+    } catch {
+      /* gone already */
+    }
+    return false;
+  }
+  try {
+    if (!lockLooksStale()) return false;
+    fs.unlinkSync(LOCK);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    fs.closeSync(fd);
+    try {
+      fs.unlinkSync(BREAK_LOCK);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function withState(fn) {
   fs.mkdirSync(DIR, { recursive: true });
   const token = `${process.pid}:${SESSION_KEY}`;
@@ -299,18 +351,7 @@ function withState(fn) {
       // alive forever. So: break when the lock is old AND its holder's pid is
       // dead, or when it is old by 6x regardless (no critical section here
       // runs a minute; the state write is a JSON read-modify-write).
-      try {
-        const lockText = fs.readFileSync(LOCK, "utf8");
-        const sep = lockText.indexOf(":");
-        const holderPid = sep >= 0 ? Number.parseInt(lockText.slice(0, sep), 10) : Number.NaN;
-        const age = Date.now() - fs.statSync(LOCK).mtimeMs;
-        if ((age > LOCK_STALE_MS && !holderAlive({ holderPid })) || age > LOCK_STALE_MS * 6) {
-          fs.unlinkSync(LOCK);
-          continue;
-        }
-      } catch {
-        /* someone else just removed it; retry */
-      }
+      if (lockLooksStale() && breakStaleLock()) continue;
       sleepMs(15);
     }
   }
@@ -439,7 +480,10 @@ const assertKey = (key, what = "key") => {
   // The CLI takes positionals (`note <key> <value…>`); `note --key k --value v`
   // stored a board key literally named "--key" with the rest as its value.
   if (key.startsWith("-")) {
-    throw new Error(`"${key}" looks like a flag, not a ${what}. The CLI form is: note <key> <value…>`);
+    throw new Error(
+      `"${key}" starts with a dash, which the bus refuses for a ${what} (it reads as a command-line flag). ` +
+        `Pick one without a leading dash. On the command line the form is: note <key> <value…>`
+    );
   }
   return key;
 };
@@ -2062,6 +2106,7 @@ function callTool(name, args) {
         touch(state);
         const now = Date.now();
         const ago = (iso) => {
+          if (!Number.isFinite(Date.parse(iso))) return "unknown";
           const secs = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
           if (secs < 60) return `${secs}s ago`;
           if (secs < 3600) return `${Math.round(secs / 60)}m ago`;
@@ -3582,6 +3627,16 @@ function registerCli(name) {
   name = assertName(name);
   withState((state) => {
     const prior = state.agents[name];
+    // A one-shot command run under the name of a session that is still
+    // running (the hook, a script, the hub acting as that session) used to
+    // overwrite that session's pid with its own short-lived one. The command
+    // exits, the pid dies, and the live session now looks gone: its name can
+    // be taken and its claims judged stale. Keep the live process's identity
+    // and only freshen lastSeen.
+    if (prior && prior.pid !== process.pid && agentRunning(prior)) {
+      prior.lastSeen = nowIso();
+      return;
+    }
     state.agents[name] = {
       sessionKey: prior?.sessionKey ?? SESSION_KEY,
       lane: prior?.lane ?? "cli",
