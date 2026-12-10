@@ -99,6 +99,26 @@ const PKG = (() => {
 })();
 const VERSION = (PKG && PKG.version) || "0.1.5";
 const PROTOCOL = "2024-11-05";
+// Versions whose initialize result we fill correctly. `instructions` is
+// optional in every one of them, so answering with the client's own pick
+// changes nothing else.
+const SUPPORTED_PROTOCOLS = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+
+// Sent once in the initialize result. Clients that defer tool schemas show a
+// fresh session only the tool NAMES, so without this nothing tells a new
+// session the bus exists or that it should register — usage decayed to the
+// one project whose memory files happened to say so (2026-12-09). Name the
+// root too: a session that sees another project's name here is on the wrong
+// bus (K1), and this is the only place it would notice before writing.
+function serverInstructions() {
+  return [
+    `agent-bus coordinates every Claude/agent session working on the project "${path.basename(PROJECT_ROOT)}" (${PROJECT_ROOT}).`,
+    "Other sessions may be running on this project right now. At the start of any task here: register(name, lane), then board() for the facts other agents left, and inbox() before touching git.",
+    "Before git checkout/stash/rebase/commit in a shared checkout: claim_tree(path, reason), and release_tree() right after.",
+    "When you learn something the next session needs (a gotcha, a decision, what shipped), post it with note(key, value) under a stable key the same turn. A problem the user reports goes in a note first.",
+    `If your work is on a different project (not this repo or one of its git worktrees), this bus is the wrong one: tell the user rather than writing project facts to it.`,
+  ].join("\n");
+}
 
 /* ── where state lives ────────────────────────────────────────────────────── */
 
@@ -327,7 +347,7 @@ function withState(fn) {
     // Write-then-rename, so a reader never sees a half-written file.
     const tmp = `${STATE}.${process.pid}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2));
-    fs.renameSync(tmp, STATE);
+    renameWithRetry(tmp, STATE);
     return result;
   } finally {
     try { fs.closeSync(fd); } catch { /* already closed */ }
@@ -336,6 +356,27 @@ function withState(fn) {
     try {
       if (fs.readFileSync(LOCK, "utf8") === token) fs.unlinkSync(LOCK);
     } catch { /* already gone */ }
+  }
+}
+
+// On Windows a rename onto a file that another process has open (the hub
+// rendering the board, a harness reading state) fails with EPERM/EACCES/EBUSY
+// for a few milliseconds. Not retrying lost the whole write and left the .tmp
+// behind — three were found in .git/agent-bus from 2026-09-12. Retry briefly,
+// and if it still fails, remove the tmp before surfacing the error.
+function renameWithRetry(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (err) {
+      const transient = err.code === "EPERM" || err.code === "EACCES" || err.code === "EBUSY";
+      if (!transient || attempt >= 40) {
+        try { fs.unlinkSync(from); } catch { /* already gone */ }
+        throw err;
+      }
+      sleepMs(25);
+    }
   }
 }
 
@@ -392,6 +433,11 @@ const nowIso = () => new Date().toISOString();
 const UNSAFE_KEY = /^(?:__proto__|constructor|prototype)$/;
 const assertKey = (key, what = "key") => {
   if (UNSAFE_KEY.test(key)) throw new Error(`"${key}" is not a usable ${what}.`);
+  // The CLI takes positionals (`note <key> <value…>`); `note --key k --value v`
+  // stored a board key literally named "--key" with the rest as its value.
+  if (key.startsWith("-")) {
+    throw new Error(`"${key}" looks like a flag, not a ${what}. The CLI form is: note <key> <value…>`);
+  }
   return key;
 };
 // An agent name becomes an object key in state and a column header on the
@@ -3523,13 +3569,17 @@ function handle(req) {
 
   try {
     if (method === "initialize") {
+      // Echo a protocol version the client asked for when we speak it, so a
+      // newer client does not have to down-negotiate to read `instructions`.
+      const asked = params?.protocolVersion;
       return write({
         jsonrpc: "2.0",
         id,
         result: {
-          protocolVersion: PROTOCOL,
+          protocolVersion: SUPPORTED_PROTOCOLS.includes(asked) ? asked : PROTOCOL,
           capabilities: { tools: {} },
           serverInfo: { name: "agent-bus", version: VERSION },
+          instructions: serverInstructions(),
         },
       });
     }
