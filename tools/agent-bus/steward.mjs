@@ -9,7 +9,9 @@
 // `triagePrompt`, `parseTriage` and `triageReport` take no I/O; the hub calls
 // `runStewardTick` with its real store and runner. The LLM is injected as
 // `classify`/`ask` so the harness proves the policy without a model, and the
-// hub proves the model wiring without policy changes.
+// hub proves the model wiring without policy changes. The ticks also take
+// `decide` (steward-rules.mjs): with no runner at all, every duty is done by
+// plain rules instead of the steward going dormant.
 //
 // C4 (nothing auto-applies) shapes the output: the steward FILES a triage
 // note — a proposal with provenance — and never edits code, rules or another
@@ -350,7 +352,7 @@ export async function reviewTask(signal, classify) {
 // The review tick: read the state, first-pass every finished task that has no
 // first-pass and no orchestrator verdict yet, stamp `task.firstPass`.
 // Transport failure = the same ONE offline note, nothing stamped, retry later.
-export async function runStewardReviewTick({ readState, writeState, ask, maxSignals = FIRST_PASS_MAX }) {
+export async function runStewardReviewTick({ readState, writeState, ask, decide = null, maxSignals = FIRST_PASS_MAX }) {
   const state = readState();
   const signals = reviewSignalsFor(state).slice(0, maxSignals);
   if (!signals.length) return { reviewed: 0 };
@@ -364,7 +366,7 @@ export async function runStewardReviewTick({ readState, writeState, ask, maxSign
     let answer = mechanical ? null : undefined;
     if (!mechanical) {
       try {
-        answer = await ask(reviewPrompt(signal));
+        answer = decide ? decide.review(signal) : await ask(reviewPrompt(signal));
       } catch (err) {
         writeState((s) => {
           s.board ??= {};
@@ -491,7 +493,7 @@ export function parseBrief(text) {
 // offline note, nothing marked, retry later. An unusable draft = ONE board
 // note with the reason, marked once — a bad brief is reported, not retried
 // into a token furnace.
-export async function runStewardBriefTick({ readState, writeState, ask, maxSignals = BRIEF_MAX }) {
+export async function runStewardBriefTick({ readState, writeState, ask, decide = null, maxSignals = BRIEF_MAX }) {
   const state = readState();
   const signals = briefSignalsFor(state).slice(0, maxSignals);
   if (!signals.length) return { drafted: 0 };
@@ -500,7 +502,7 @@ export async function runStewardBriefTick({ readState, writeState, ask, maxSigna
   for (const signal of signals) {
     let answer;
     try {
-      answer = await ask(briefPrompt(signal));
+      answer = decide ? decide.brief(signal) : await ask(briefPrompt(signal));
     } catch (err) {
       writeState((s) => {
         s.board ??= {};
@@ -561,7 +563,7 @@ export async function runStewardBriefTick({ readState, writeState, ask, maxSigna
 // one upserted `steward/offline` note says so, NOTHING is marked triaged, and
 // the tick stops — signals stay un-triaged and a later tick retries them. An
 // upserted note cannot spam; a re-triaged signal cannot be lost.
-export async function runStewardTick({ readState, writeState, ask, maxSignals = 10 }) {
+export async function runStewardTick({ readState, writeState, ask, decide = null, maxSignals = 10 }) {
   const state = readState();
   const steward = state.steward ?? {};
   const done = new Set(steward.triaged ?? []);
@@ -582,7 +584,7 @@ export async function runStewardTick({ readState, writeState, ask, maxSignals = 
   for (const report of signals) {
     let answer;
     try {
-      answer = await ask(triagePrompt(report, existing));
+      answer = decide ? decide.triage(report, existing) : await ask(triagePrompt(report, existing));
     } catch (err) {
       writeState((s) => {
         s.board ??= {};
@@ -721,6 +723,7 @@ export async function runStewardPromotionTick({
   readState,
   writeState,
   ask,
+  decide = null,
   rulebook = null,
   maxSignals = PROMOTION_MAX,
 }) {
@@ -736,7 +739,7 @@ export async function runStewardPromotionTick({
   for (const signal of signals) {
     let answer;
     try {
-      answer = await ask(promotionPrompt(signal, existingRuleIds));
+      answer = decide ? decide.promotion(signal, existingRuleIds) : await ask(promotionPrompt(signal, existingRuleIds));
     } catch (err) {
       writeState((s) => {
         s.board ??= {};

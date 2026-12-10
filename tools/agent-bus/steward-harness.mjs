@@ -668,4 +668,87 @@ await check("runStewardPromotionTick: transport failure files ONE offline note, 
   assert.equal(state.steward.promoted?.length ?? 0, 0, "signals remain retryable");
 });
 
+// ── the steward with no model (steward-rules.mjs) ──────────────────────────
+// Every rules decision must survive the SAME strict parser a model reply
+// does, and the ticks must file with no runner at all: an `ask` that throws
+// proves nothing reached for a model.
+
+const { stewardRules, triageDecision, reviewDecision, briefDecision, promotionDecision } =
+  await import("./steward-rules.mjs");
+const noModel = async () => { throw new Error("no runner — the model must not be asked"); };
+
+await check("rules: triage verdicts parse, and say they are rules", () => {
+  const cases = [
+    [{ source: "note", key: "problem/x", value: "The hub page renders nothing at all." }, "defect"],
+    [{ source: "failed-task", key: "t9", value: "stack trace about a runner" }, "defect"],
+    [{ source: "note", key: "problem/w", value: "FIX 2026-09-13 21:20Z (camera-local): override added." }, "lesson"],
+    [{ source: "note", key: "problem/y", value: "FIXED in abc1234: the lock is released." }, "lesson"],
+    [{ source: "note", key: "problem/z", value: "gpt-oss should not get long briefs; its runner truncates." }, "routing-fact"],
+  ];
+  for (const [report, kind] of cases) {
+    const parsed = parseTriage(triageDecision(report));
+    assert.ok(!parsed.error, parsed.error);
+    assert.equal(parsed.kind, kind, report.value);
+    assert.ok(parsed.reason.includes("rules, no model"), parsed.reason);
+  }
+});
+
+await check("rules: review flags truncation marks and never claims to have read the draft", () => {
+  const concerns = [
+    "[no final answer — stopped early]",
+    "here is the code:\n```js\nconst a = 1;\n",
+    "x".repeat(500) + " and then the function continues with",
+  ];
+  for (const result of concerns) {
+    assert.equal(parseReview(reviewDecision({ result })).verdict, "concerns", result.slice(0, 40));
+  }
+  const ok = parseReview(reviewDecision({ result: "Done. The table now sorts by date." }));
+  assert.equal(ok.verdict, "pass");
+  assert.ok(/nobody has read it/.test(ok.reason), ok.reason);
+});
+
+await check("rules: a brief parses, carries the report's own CLAIMED/TRUE and context", () => {
+  const brief = briefDecision({
+    key: "problem/two-hubs",
+    title: "problem/two-hubs",
+    value: "Two hubs start on one project. CLAIMED: one hub per project. TRUE: open picks a free port and spawns a twin. See hub.mjs and `agent-bus open`, commit 0e81a68.",
+  });
+  const parsed = parseBrief(brief);
+  assert.ok(!parsed.error, parsed.error);
+  for (const want of ["spawns a twin", "hub.mjs", "agent-bus open", "0e81a68", "not a model"]) {
+    assert.ok(parsed.brief.includes(want), `brief should mention ${want}`);
+  }
+});
+
+await check("rules: a promotion parses into the rulebook grammar with the next free E id", () => {
+  const parsed = parsePromotion(promotionDecision(
+    { key: "miss-count-from-thin-air", seen: 3, value: "SELF-REPORTED MISS. CLAIMED: the count. TRUE: it was a guess." },
+    ["E1", "E6", "B2"],
+  ));
+  assert.ok(!parsed.error, parsed.error);
+  assert.equal(parsed.id, "E7");
+  assert.ok(parsed.rule.includes("it was a guess"));
+});
+
+await check("rules: all four ticks file with NO runner — the steward is not dormant", async () => {
+  const state = stateWith(
+    { "problem/hub-blank": NOTE("The hub page renders nothing at all for a fresh install."), ...missBoard(3) },
+    [{ id: "t1", status: "done", title: "write x", prompt: "write x", result: "Done. Wrote x with tests." }],
+  );
+  const store = { readState: () => state, writeState: (fn) => fn(state), ask: noModel, decide: stewardRules };
+  const tri = await runStewardTick(store);
+  assert.equal(tri.offline, undefined, "no offline note: nothing tried to reach a model");
+  assert.ok(tri.triaged >= 1, `triaged ${tri.triaged}`);
+  const rev = await runStewardReviewTick(store);
+  assert.equal(rev.reviewed, 1);
+  assert.equal(state.tasks[0].firstPass.verdict, "pass");
+  const brf = await runStewardBriefTick(store);
+  assert.ok(brf.drafted >= 1, `drafted ${brf.drafted}`);
+  const draft = state.tasks.find((t) => t.status === "draft");
+  assert.ok(draft && /PROBLEM:/.test(draft.prompt), "a DRAFT brief task was filed, still gated on a human apply");
+  const prm = await runStewardPromotionTick({ ...store, rulebook: RULEBOOK_MD });
+  assert.ok(prm.promoted >= 1, `promoted ${prm.promoted}`);
+  assert.ok(!state.board["steward/offline"], "no offline note anywhere");
+});
+
 summary();

@@ -56,6 +56,7 @@ import {
   runStewardPromotionTick,
   askBus,
 } from "./steward.mjs";
+import { stewardRules } from "./steward-rules.mjs";
 // The bus's own decay contract (spec recall-and-care.md §4): pure module, so a
 // static import is safe here — the hub renders it per request, the caretaker
 // files it per poll, and neither touches disk through this file.
@@ -2667,9 +2668,11 @@ function runDashboard(port) {
     // or touches another agent's note.
     //
     // The runner is the local fleet's default, overridable (STEWARD_RUNNER, and
-    // STEWARD_REVIEW_RUNNER for the reader); with no enabled runner the loop is
-    // a no-op and the bus is exactly what it was before — the same
-    // absence-changes-nothing rule the Ollama integration has kept. One tick at
+    // STEWARD_REVIEW_RUNNER for the reader). With no enabled runner the duties
+    // run on plain rules (steward-rules.mjs) instead of going dormant — most
+    // installs have no local model, and "filed by nobody" was the drop this
+    // loop exists to prevent (problem/steward-dormant-no-model). Every rules
+    // decision says so in its own text. One tick at
     // a time: a slow model must not stack ticks. A tick that dies is logged and
     // the loop lives — the steward must not become a way to crash the dashboard.
     const STEWARD_INTERVAL_MS = 60_000;
@@ -2678,16 +2681,18 @@ function runDashboard(port) {
       if (stewardBusy) return;
       stewardBusy = true;
       try {
-        let runner;
+        let runner = null;
         try {
           runner = findRunner(process.env.STEWARD_RUNNER);
         } catch {
-          return; // no enabled runner — the steward stays dormant, bus unchanged
+          /* no enabled runner — every duty below runs on rules */
         }
+        const decide = runner ? null : stewardRules;
         const res = await runStewardTick({
           readState: () => withState((s) => s),
           writeState: (fn) => withState(fn),
           ask: (prompt) => askRunner(runner, prompt),
+          decide,
         });
         if (res.offline)
           process.stdout.write("steward: runner unreachable — signals stay un-triaged and will retry\n");
@@ -2696,7 +2701,7 @@ function runDashboard(port) {
         // Duty 2, same loop. A reader that reads better than the triager is a
         // runner entry away — this one only falls back to the same runner.
         let reviewRunner = runner;
-        if (process.env.STEWARD_REVIEW_RUNNER) {
+        if (runner && process.env.STEWARD_REVIEW_RUNNER) {
           try {
             reviewRunner = findRunner(process.env.STEWARD_REVIEW_RUNNER);
           } catch {
@@ -2707,6 +2712,7 @@ function runDashboard(port) {
           readState: () => withState((s) => s),
           writeState: (fn) => withState(fn),
           ask: (prompt) => askRunner(reviewRunner, prompt),
+          decide,
         });
         if (rev.offline)
           process.stdout.write("steward: runner unreachable for review — finished tasks stay un-first-passed and will retry\n");
@@ -2716,7 +2722,7 @@ function runDashboard(port) {
         // — dispatch is the orchestrator's approve, pre-dispatch. The steward
         // never queues work itself (C4).
         let briefRunner = runner;
-        if (process.env.STEWARD_BRIEF_RUNNER) {
+        if (runner && process.env.STEWARD_BRIEF_RUNNER) {
           try {
             briefRunner = findRunner(process.env.STEWARD_BRIEF_RUNNER);
           } catch {
@@ -2727,6 +2733,7 @@ function runDashboard(port) {
           readState: () => withState((s) => s),
           writeState: (fn) => withState(fn),
           ask: (prompt) => askRunner(briefRunner, prompt),
+          decide,
         });
         if (brf.offline)
           process.stdout.write("steward: runner unreachable for briefs — triaged defects stay brief-less and will retry\n");
@@ -2737,7 +2744,7 @@ function runDashboard(port) {
         // the rulebook's own — as a board note the maintainer can paste into
         // docs/build-rules.md. The steward NEVER writes the rulebook (C4).
         let promotionRunner = runner;
-        if (process.env.STEWARD_PROMOTION_RUNNER) {
+        if (runner && process.env.STEWARD_PROMOTION_RUNNER) {
           try {
             promotionRunner = findRunner(process.env.STEWARD_PROMOTION_RUNNER);
           } catch {
@@ -2754,6 +2761,7 @@ function runDashboard(port) {
           readState: () => withState((s) => s),
           writeState: (fn) => withState(fn),
           ask: (prompt) => askRunner(promotionRunner, prompt),
+          decide,
           rulebook,
         });
         if (prm.offline)
