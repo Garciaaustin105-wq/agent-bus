@@ -672,9 +672,17 @@ function pidAlive(pid) {
  *  host that is not this one falls back to the time rule. A CLI one-shot
  *  records the pid of an ephemeral process — the check then reads false and
  *  the card falls back to lastSeen, which is the honest display for it. */
+// How long a live pid is believed without the agent touching the bus. Windows
+// recycles pids: a session last seen 2026-09-29 read as alive on 2026-12-09
+// because some unrelated process had its old pid, so it never left the board.
+// A day covers any real stretch of local work between bus calls.
+const PID_TRUST_MS = 24 * 60 * 60 * 1000;
+
 function agentRunning(a) {
   if (!a || !pidAlive(a.pid)) return false;
   if (a.host && a.host !== os.hostname()) return false;
+  const seen = Date.parse(a.lastSeen ?? a.registeredAt ?? 0);
+  if (!(Date.now() - seen <= PID_TRUST_MS)) return false;
   return true;
 }
 

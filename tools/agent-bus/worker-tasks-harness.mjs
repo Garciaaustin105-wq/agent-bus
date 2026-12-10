@@ -156,6 +156,21 @@ check("a live process is not pruned however cold its lastSeen — the pid is pro
   assert.equal(after["gone-runner"], undefined, "the dead-process agent's name frees up");
 });
 
+check("a live pid is not believed past a day of silence — Windows recycles pids", () => {
+  // A session last seen in September kept showing on the board in December
+  // because an unrelated process had been handed its old pid.
+  const old = new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString();
+  const s = readState();
+  s.agents["recycled-pid"] = {
+    sessionKey: "k", lane: "cli", cwd: HOME, host: os.hostname(),
+    pid: process.pid, // alive — but not this agent's process any more
+    registeredAt: old, lastSeen: old,
+  };
+  fs.writeFileSync(path.join(HOME, ".agent-bus", "state.json"), JSON.stringify(s));
+  asActor("long-runner", () => callTool("status"));
+  assert.equal(readState().agents["recycled-pid"], undefined, "a day-silent agent is pruned even with a live pid");
+});
+
 check("ping breathes — the cheapest mutating call keeps a working agent on the board", () => {
   registerCli("pinger");
   const before = readState().agents["pinger"].lastSeen;
