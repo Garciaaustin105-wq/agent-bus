@@ -84,8 +84,12 @@ t("a notification draws no reply", await (async () => {
 })());
 
 console.log("\n[identity]");
-const early = await a.call("claim_tree", { path: "/x", reason: "too soon" });
-t("acting before register is refused", early.isError && early.text.includes("register"));
+// A session that skips register() is registered under a provisional name
+// instead of refused: refusing lost the note it was trying to post.
+const early = await a.call("ping", {});
+t("acting before register auto-registers a provisional name", !early.isError, early.text);
+const provisional = (await a.call("agents")).text;
+t("...which shows on the roster as session-xxxxxx", /session-[0-9a-f]{6} \(you\)/.test(provisional), provisional);
 const joined = (await a.call("register", { name: "lane-d", lane: "components UI" })).text;
 t("register succeeds", joined.includes("lane-d"));
 t("every joining agent is told the cost rules (H16, J5, J6, K2)", ["COST RULES", "ENTERS context", "whole file", "retries a miss once", "one command"].every((w) => joined.includes(w)));
@@ -94,6 +98,7 @@ const roster = await a.call("agents");
 t("each agent sees the other", roster.text.includes("opus-desktop"));
 t("...and its lane", roster.text.includes("desktop pass"));
 t("...and knows which one is itself", roster.text.includes("(you)"));
+t("register after the provisional name renames it — no leftover session-xxxxxx", !/session-[0-9a-f]{6}/.test(roster.text), roster.text);
 const dup = await b.call("register", { name: "lane-d" });
 t("a live name cannot be taken twice", dup.isError && dup.text.includes("already registered"));
 // The restart case: the app is closed and reopened inside the hour. The old

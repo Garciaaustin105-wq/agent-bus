@@ -162,7 +162,9 @@ function stateDir() {
   const dir = fs.existsSync(gitDir)
     ? path.join(gitDir, "agent-bus")
     : path.join(PROJECT_ROOT, ".agent-bus");
-  fs.mkdirSync(dir, { recursive: true });
+  // Created on first WRITE (withState), not here: every MCP server start and
+  // every read-only CLI call runs this, and making the folder here left an
+  // empty .agent-bus in every non-git folder a session merely opened in.
   return dir;
 }
 
@@ -268,6 +270,7 @@ const TRANSIENT_LOCK_OPEN_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
  * cleanup path.
  */
 function withState(fn) {
+  fs.mkdirSync(DIR, { recursive: true });
   const token = `${process.pid}:${SESSION_KEY}`;
   let fd = null;
   let lastTransient = null;
@@ -684,6 +687,43 @@ function pruneAgents(state) {
   for (const [name, a] of Object.entries(state.agents)) {
     if (Date.parse(a.lastSeen ?? 0) < cutoff && !agentRunning(a)) delete state.agents[name];
   }
+}
+
+// The session-start digest. Newest facts first, each cut to one line: a
+// session that wants the whole value calls board(); this only has to make it
+// obvious that the board holds something worth reading.
+const BRIEF_KEYS = 8;
+const BRIEF_LINE = 160;
+function briefText(state, root) {
+  const name = path.basename(root);
+  // No bus in this folder: say nothing. The hook runs in every session,
+  // including scratch folders that will never have a bus.
+  if (!state) return "";
+  const oneLine = (s) => {
+    const t = String(s ?? "").replace(/\s+/g, " ").trim();
+    return t.length > BRIEF_LINE ? t.slice(0, BRIEF_LINE - 1) + "…" : t;
+  };
+  const cutoff = Date.now() - 60 * 60 * 1000;
+  const live = Object.entries(state.agents ?? {})
+    .filter(([, a]) => Date.parse(a.lastSeen ?? 0) >= cutoff || agentRunning(a));
+  const lock = state.lock && Date.parse(state.lock.expiresAt ?? 0) > Date.now() ? state.lock : null;
+  const blocks = (state.blocks ?? []).filter((b) => b.status === "open");
+  const recent = Object.entries(state.board ?? {})
+    .sort((a, b) => String(b[1]?.at ?? "").localeCompare(String(a[1]?.at ?? "")))
+    .slice(0, BRIEF_KEYS);
+  const lines = [
+    `agent-bus for "${name}" — other sessions share this board. register(name, lane) first; post what the next session needs with note(key, value).`,
+    live.length
+      ? `Active (last hour): ${live.map(([n, a]) => (a.lane ? `${n} (${oneLine(a.lane).slice(0, 60)})` : n)).join(", ")}`
+      : "Active: nobody in the last hour.",
+    lock ? `Working tree HELD by ${lock.holder}: ${lock.path} — ${oneLine(lock.reason)}` : "Working tree: free.",
+  ];
+  if (blocks.length) lines.push(`Open blockers: ${blocks.map((b) => `${b.id} ${oneLine(b.what)}`).join("; ")}`);
+  if (recent.length) {
+    lines.push(`Newest of ${Object.keys(state.board).length} board notes (board() for full text):`);
+    for (const [k, v] of recent) lines.push(`  ${k} — ${v?.by ?? "?"}, ${String(v?.at ?? "").slice(0, 10)}: ${oneLine(v?.value)}`);
+  }
+  return lines.join("\n");
 }
 
 function touch(state) {
@@ -1129,6 +1169,16 @@ function callTool(name, args) {
             throw new Error(
               `"${wanted}" is already registered by another live session (last seen ${Math.round(age / 1000)}s ago). Pick a different name.`
             );
+          }
+        }
+        // Registering a real name replaces this session's provisional
+        // session-xxxxxx entry. Only that one: the hub and the harnesses act
+        // as several named agents from one process, and those must all stay.
+        const provisional = `session-${SESSION_KEY.slice(0, 6)}`;
+        for (const [n, a] of Object.entries(state.agents)) {
+          if (n === provisional && n !== wanted && a.sessionKey === SESSION_KEY) {
+            delete state.agents[n];
+            if (state.lock?.holder === n) state.lock.holder = wanted;
           }
         }
         myName = wanted;
@@ -2970,6 +3020,11 @@ function runCli(argv) {
         return say(callTool("agents", {}));
       case "status":
         return say(callTool("status", {}));
+      // Read-only digest for a session-start hook: it must not register an
+      // agent or take the state lock, and it must stay short because it is
+      // pasted into every new session's context.
+      case "brief":
+        return say(briefText(readStateForRoot(PROJECT_ROOT), PROJECT_ROOT));
       // A one-line "I am here" for an agent doing long local work: the
       // cheapest mutating call, so the board keeps showing you while you work.
       case "ping":
@@ -3588,6 +3643,20 @@ function handle(req) {
       return write({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
     }
     if (method === "tools/call") {
+      // A session that skips register() used to get "Call register(name)
+      // first" on its first note() — and agents mostly gave up rather than
+      // retry, so the fact was lost and the session never showed on the hub.
+      // Register it under a provisional name instead; a later register(name)
+      // from the same session just renames it. Only here, on the MCP path:
+      // the CLI and the hub set their own actor before calling.
+      if (!myName && params?.name && params.name !== "register") {
+        try {
+          callTool("register", {
+            name: `session-${SESSION_KEY.slice(0, 6)}`,
+            lane: "auto-registered: call register(name, lane) to say what this session is on",
+          });
+        } catch { /* the real call below still reports its own error */ }
+      }
       const text = callTool(params?.name, params?.arguments ?? {});
       return write({
         jsonrpc: "2.0",
