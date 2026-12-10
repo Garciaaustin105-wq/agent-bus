@@ -127,6 +127,24 @@ check("statePathForRoot-mirrors-the-state-dir-shape", () => {
   assert.equal(statePathForRoot(noGit), path.join(noGit, ".agent-bus", "state.json"));
 });
 
+check("a-linked-worktree-root-reads-the-main-repos-bus", () => {
+  // A worktree's .git is a FILE pointing into the main repo's .git/worktrees.
+  const main = path.join(HOME, "mainrepo");
+  const wtGit = path.join(main, ".git", "worktrees", "wt1");
+  fs.mkdirSync(wtGit, { recursive: true });
+  fs.writeFileSync(path.join(wtGit, "commondir"), "../..\n");
+  const wt = path.join(HOME, "wt1");
+  fs.mkdirSync(wt, { recursive: true });
+  fs.writeFileSync(path.join(wt, ".git"), `gitdir: ${wtGit}\n`);
+  assert.equal(statePathForRoot(wt), path.join(main, ".git", "agent-bus", "state.json"));
+});
+
+check("the-21st-space-is-refused-not-silently-evicting-another", () => {
+  const twenty = Array.from({ length: 20 }, (_, i) => ({ name: `p${String(i).padStart(2, "0")}`, root: HOME }));
+  assert.throws(() => addProject(twenty, "aaa", HOME), /already holds 20/);
+  assert.equal(addProject(twenty, "p05", HOME).length, 20, "re-registering an existing name still works");
+});
+
 check("registry-round-trips-and-corrupt-file-reads-as-empty", () => {
   const dir = path.join(HOME, "reg");
   assert.deepEqual(readRegistry(dir), [], "no file yet → empty, not a crash");

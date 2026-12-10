@@ -41,7 +41,9 @@ export const WELL_KNOWN_PORTS = [
   { port: 5000, kind: "openai", label: "text-generation-webui" },
 ];
 
-const LOOPBACK = /^(?:127\.|localhost$|::1$|\[::1\]$)/;
+// The WHOLE host must be loopback. A prefix match let "127.0.0.1.evil.com"
+// (a real hostname a runner's baseUrl can name) through as if it were local.
+const LOOPBACK = /^(?:127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|localhost|::1|\[::1\])$/i;
 /** Shared with server.mjs: a local runner URL is loopback or it is refused. */
 export const assertLoopback = (host) => {
   if (!LOOPBACK.test(host)) {

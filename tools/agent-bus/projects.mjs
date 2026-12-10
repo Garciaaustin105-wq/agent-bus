@@ -67,6 +67,11 @@ export function cleanRoot(wanted) {
 export function addProject(entries, name, root) {
   const nameL = cleanName(name);
   const rest = entries.filter((e) => e.name !== nameL);
+  // Past the cap, registryList trimmed the sorted list and silently dropped
+  // whichever space sorted last — sometimes the one just "Registered".
+  if (rest.length >= MAX_PROJECTS) {
+    throw new Error(`The registry already holds ${MAX_PROJECTS} spaces — remove one (project_remove) before adding "${nameL}".`);
+  }
   return [...rest, { name: nameL, root }].sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -114,9 +119,30 @@ export function resolveProject(entries, wanted, ownRoot) {
  * simply reads as an empty one.
  */
 export function statePathForRoot(root) {
-  return fs.existsSync(path.join(root, ".git"))
-    ? path.join(root, ".git", "agent-bus", "state.json")
-    : path.join(root, ".agent-bus", "state.json");
+  return path.join(busDirForRoot(root), "state.json");
+}
+
+/**
+ * The bus folder for a project root. A linked worktree's `.git` is a FILE
+ * ("gitdir: <main>/.git/worktrees/<name>"), and the bus lives in the main
+ * repository's .git — worktrees share one bus. Joining "agent-bus" onto the
+ * file path read an empty bus for any worktree root.
+ */
+export function busDirForRoot(root) {
+  const dotGit = path.join(root, ".git");
+  let st;
+  try { st = fs.statSync(dotGit); } catch { return path.join(root, ".agent-bus"); }
+  if (st.isDirectory()) return path.join(dotGit, "agent-bus");
+  try {
+    const m = fs.readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+?)\s*$/m);
+    if (m) {
+      const gitdir = path.resolve(root, m[1]);
+      let common = gitdir;
+      try { common = path.resolve(gitdir, fs.readFileSync(path.join(gitdir, "commondir"), "utf8").trim()); } catch {}
+      return path.join(common, "agent-bus");
+    }
+  } catch {}
+  return path.join(root, ".agent-bus");
 }
 
 /**

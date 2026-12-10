@@ -135,6 +135,15 @@ await check("a SECOND hub on the same port refuses to start — one bus, one ste
   assert.ok(!dupOut.join("").includes("dashboard: http://"), "the twin started a dashboard anyway");
 });
 
+// A same-origin form post, as the dashboard's own forms send it.
+const form = (fields, at = "/") =>
+  fetch(`${base}${at}`, {
+    method: "POST",
+    redirect: "manual",
+    headers: { "content-type": "application/x-www-form-urlencoded", origin: base },
+    body: new URLSearchParams(fields).toString(),
+  });
+
 await check("an evil Origin is refused — the drive-by form POST gets nothing", async () => {
   const res = await fetch(`${base}/`, {
     method: "POST",
@@ -982,18 +991,43 @@ await check("live pages refresh themselves — the app window has no reload key"
   const d1 = await (await GET(`${base}/`)).text();
   assert.ok(d1.includes('meta name="hub-render"'), "the board carries a render marker");
   assert.ok(d1.includes("setInterval"), "the board carries the watcher");
-  // two renders of the SAME page must carry different markers, or the watcher
-  // could never see a change and would never reload
+  // The marker is the page's own hash: an unchanged page keeps it (no reload
+  // that collapses what the person opened); a changed board gets a new one.
   const d2 = await (await GET(`${base}/`)).text();
   const m1 = d1.match(/hub-render" content="(\d+)"/)[1];
   const m2 = d2.match(/hub-render" content="(\d+)"/)[1];
-  assert.notEqual(m1, m2, "each render stamps its own marker");
+  const strip = (h) => h.replace(/hub-render" content="\d+"/, "");
+  if (strip(d1) === strip(d2)) assert.equal(m1, m2, "the same page keeps its marker");
+  await form({ action: "note", key: "render-check", value: `v${Date.now()}` });
+  const d3 = await (await GET(`${base}/`)).text();
+  assert.notEqual(d3.match(/hub-render" content="(\d+)"/)[1], m1, "a changed board gets a new marker");
   const tp = await (await GET(`${base}/task/${task.id}`)).text();
   assert.ok(tp.includes('meta name="hub-render"'), "task pages carry the marker too");
   // the saved copy stays on its blind meta refresh — the watcher would only
   // ever compare the file against itself
   const saved = fs.readFileSync(path.join(HOME, ".git", "agent-bus", "status.html"), "utf8");
   assert.ok(saved.includes('http-equiv="refresh"') && !saved.includes("setInterval"), "saved copy untouched");
+});
+
+await check("a write aimed at an unregistered space is refused, not sent to the hub's own board", async () => {
+  const res = await form({ action: "note", key: "lost-note", value: "x" }, "/?p=no-such-space");
+  assert.equal(res.status, 409, `expected 409, got ${res.status}`);
+  const st = JSON.parse(fs.readFileSync(path.join(stateDir, "state.json"), "utf8"));
+  assert.equal(st.board["lost-note"], undefined, "nothing landed on the own board");
+});
+
+await check("a CR/LF in `back` cannot crash the hub", async () => {
+  const res = await form({ action: "note", key: "k-crlf", value: "v", back: "/x\r\nSet-Cookie: a=b" });
+  assert.equal(res.status, 303);
+  assert.ok(!(res.headers.get("location") || "").includes("Set-Cookie"), "the bad back is ignored");
+  assert.equal((await GET(`${base}/`)).status, 200, "the hub is still up");
+});
+
+await check("a message to an inherited key like `constructor` is refused", async () => {
+  const res = await form({ action: "message", to: "constructor", text: "hello" });
+  assert.match(decodeURIComponent(res.headers.get("location") || ""), /No agent named "constructor"/);
+  assert.equal((await GET(`${base}/history/constructor`)).status, 404, "no history page for an inherited key");
+  assert.equal((await GET(`${base}/task/%E0%A4%A`)).status, 404, "a malformed escape is a 404, not a 500");
 });
 
 // Kill, then give the hub a beat to release its fs.watchFile before the tree

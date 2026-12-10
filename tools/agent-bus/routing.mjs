@@ -129,7 +129,8 @@ export function recommendRunner(task, runners, history) {
   for (const h of history ?? []) (by[h.runner] ||= []).push(h);
   const score = (id) => {
     const rec = (by[id] ?? []).slice(-10);
-    return rec.reduce((s, r) => s + (r.status === "done" ? 1 : -2), 0);
+    // An empty answer is a miss, as everywhere else in this file.
+    return rec.reduce((s, r) => s + (r.status === "done" && !r.empty ? 1 : -2), 0);
   };
   const streakOf = (id) => {
     const rec = (by[id] ?? []).slice(-10);
@@ -257,7 +258,8 @@ export function pickForRole(role, task, runners, history, exclude = []) {
     const misses = rec.filter((h) => h.status === "failed" || h.empty).length;
     const answers = rec.filter((h) => h.status === "done" && !h.empty);
     const times = answers.map((h) => h.ms).filter((ms) => Number.isFinite(ms) && ms >= 0).sort((a, b) => a - b);
-    const medianMs = times.length ? times[Math.floor((times.length - 1) / 2)] : null;
+    const mid = times.length >> 1;
+    const medianMs = !times.length ? null : times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
     const avgChars = answers.length ? Math.round(answers.reduce((a, h) => a + h.chars, 0) / answers.length) : 0;
     const s = { id: r.id, n, measured: n >= MEASURED_FINISHES, missRate: n ? misses / n : 0, medianMs, avgChars };
     survivors.push(s);

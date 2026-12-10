@@ -50,7 +50,8 @@ export const JUDGE_INSTRUCTION =
 
 /** Pull `SCORE: n` out of a judge reply; null when the judge did not answer in format. */
 export function parseJudgeScore(text) {
-  const m = String(text ?? "").match(/SCORE:\s*(\d{1,2})(?:\s*\/\s*10)?\b/i);
+  // Decimals are read whole: "8.5" used to parse as 8 (\b matched before the dot).
+  const m = String(text ?? "").match(/SCORE:\s*(\d{1,2}(?:\.\d+)?)(?:\s*\/\s*10)?(?![\d.])/i);
   if (!m) return null;
   const n = Number(m[1]);
   return n >= 0 && n <= 10 ? n : null;
@@ -187,7 +188,7 @@ export function pruneSuggestions(ranked) {
     out.push({
       id: r.id,
       cmd: `ollama rm ${r.model ?? r.id}`,
-      reason: `quality ${r.quality.toFixed(1)} vs winner ${winner.quality.toFixed(1)}, and only ${ratio(winner.speed, r.speed)} the winner's speed`,
+      reason: `quality ${r.quality.toFixed(1)} vs winner ${winner.quality.toFixed(1)}, and only ${ratio(r.speed, winner.speed)}× the winner's speed`,
     });
   }
   return out;

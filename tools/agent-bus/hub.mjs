@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { LIVE_MS, readSessions } from "./sessions.mjs";
 import { compactionSavings, watch } from "./token-watch.mjs";
 import { extractHistory, routingVerdicts } from "./routing.mjs";
@@ -547,7 +547,21 @@ const PAGE_CSS = `<style>
 // compares the server's render marker. A new marker means new state worth
 // showing — but never while someone is typing or a form holds unsaved text;
 // being one render stale beats stealing the user's keystrokes.
-const REFRESH_META = (stamp) => `<meta name="hub-render" content="${stamp}">`;
+// The marker is a hash of the page itself, filled in by stampRender() as the
+// page is sent. It used to be Date.now(), so every fetch differed and the
+// watcher reloaded every 4 seconds whether or not anything had changed —
+// collapsing every <details> the person had opened.
+const RENDER_SLOT = "__HUB_RENDER__";
+const REFRESH_META = () => `<meta name="hub-render" content="${RENDER_SLOT}">`;
+// A malformed %-escape in a page path is "no such page", not a 500.
+function safeDecode(s) {
+  try { return decodeURIComponent(s); } catch { return "\u0000"; }
+}
+function stampRender(html) {
+  if (!html.includes(RENDER_SLOT)) return html;
+  const n = createHash("sha1").update(html).digest().readUInt32BE(0);
+  return html.replace(`content="${RENDER_SLOT}"`, `content="${n}"`);
+}
 const REFRESH_JS = `<script>
 setInterval(async () => {
   try {
@@ -1673,12 +1687,15 @@ function taskPageHtml(id, flash, proj) {
     // definition; notes and messages are shown because they are how problems
     // get reported — an agent files a note or a message rather than a
     // structured "issue", so text mentioning the id is the ledger.
+    // "t2" must not match "t22": the id stands alone, not as a prefix.
+    const idRe = new RegExp(`(^|[^A-Za-z0-9])${task.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![0-9A-Za-z])`);
+    const namesId = (s) => idRe.test(s);
     const mentions = Object.entries(state.board ?? {})
-      .filter(([k, v]) => k.includes(task.id) || String(v.value ?? "").includes(task.id))
+      .filter(([k, v]) => namesId(k) || namesId(String(v.value ?? "")))
       .map(([k, v]) => `<div class="msg"><b>${esc(k)}</b> <span class="mut">${esc(v.by)} · ${esc(ago(v.at))}</span>
         <p class="msgtext">${esc(v.value)}</p></div>`);
     const messages = (state.messages ?? [])
-      .filter((m) => String(m.text ?? "").includes(task.id))
+      .filter((m) => namesId(String(m.text ?? "")))
       .slice(-20)
       .map((m) => `<div class="msg"><span class="mut">${esc(m.at)}</span>
         <b>${esc(m.from)}</b> → <b>${esc(m.to)}</b>
@@ -1923,7 +1940,7 @@ function handoffPageHtml(key, flash, proj, hIdx = null) {
       return `${Math.round(s / 3600)}h ago`;
     };
 
-    const active = state.board?.[key];
+    const active = Object.hasOwn(state.board ?? {}, key) ? state.board[key] : undefined;
     const activeHandoff = active && active.kind === "handoff" ? active : null;
     // A state written before the verb existed has no handoffs map at all — that
     // reads as "no history", not as an error.
@@ -2076,7 +2093,7 @@ function historyPageHtml(key, flash, proj) {
       return `${Math.round(s / 3600)}h ago`;
     };
 
-    const active = state.board?.[key];
+    const active = Object.hasOwn(state.board ?? {}, key) ? state.board[key] : undefined;
     // States written before any overwrite happened have neither store —
     // that reads as "no history", not as an error.
     const noteHist = Array.isArray(state.archive?.[key]) ? state.archive[key] : [];
@@ -2386,6 +2403,7 @@ function runProjectAction(action, form, proj, actor) {
       break;
     case "claim":
       args = ["claim", actor, form.get("path"), form.get("reason")];
+      if (Number(form.get("minutes")) > 0) args.push("--minutes", String(Number(form.get("minutes"))));
       break;
     case "release":
       args = ["release", actor];
@@ -2393,6 +2411,7 @@ function runProjectAction(action, form, proj, actor) {
     case "task":
       args = ["task", form.get("lane") || "local", form.get("title"), form.get("prompt")];
       if (form.get("stage")) args.push("--stage", form.get("stage"));
+      if (form.get("runner_id")) args.push("--runner", form.get("runner_id"));
       break;
     case "review":
       args = ["review", form.get("task_id"), form.get("verdict"), form.get("notes") || ""].filter(
@@ -2490,7 +2509,7 @@ function postFromWindow(to, text) {
   if (!toName) throw new Error("A recipient is required.");
   if (!body) throw new Error("The message needs text.");
   return withState((state) => {
-    if (toName !== "all" && !state.agents[toName]) {
+    if (toName !== "all" && !Object.hasOwn(state.agents, toName)) {
       throw new Error(
         `No agent named "${toName}" is registered. Active: ${Object.keys(state.agents).join(", ") || "none"}.`
       );
@@ -2558,6 +2577,15 @@ function runDashboard(port) {
         const url = new URL(req.url, "http://127.0.0.1");
         const proj = currentProject(url.searchParams.get("p"));
         if (req.method === "POST") {
+          // A tab still open on a space that was removed, moved or mistyped
+          // resolved to the hub's OWN bus, so its write landed on the wrong
+          // board under a normal success flash.
+          if (proj.unknown) {
+            res.writeHead(409, { "content-type": "text/plain; charset=utf-8" });
+            res.end(`No project space named "${proj.unknown}" is registered here — nothing was written. Reopen the dashboard and pick the space again.`);
+            req.resume();
+            return;
+          }
           let body = "";
           req.on("data", (c) => {
             body += c;
@@ -2583,12 +2611,20 @@ function runDashboard(port) {
             const sel = proj.own ? "" : `p=${encodeURIComponent(proj.name)}&`;
             const back = form.get("back");
             const flashQ = `flash=${encodeURIComponent(String(flash).slice(0, 400))}`;
-            const loc =
-              back && back.startsWith("/") && !back.startsWith("//")
-                ? `${back}${back.includes("?") ? "&" : "?"}${flashQ}`
-                : `/?${sel}${flashQ}`;
-            res.writeHead(303, { location: loc });
-            res.end();
+            // A CR/LF in `back` made writeHead throw inside this async handler —
+            // an unhandled rejection that took the whole hub down.
+            const safeBack =
+              back && back.startsWith("/") && !back.startsWith("//") && !/[\x00-\x1f\x7f\\]/.test(back);
+            const loc = safeBack
+              ? `${back}${back.includes("?") ? "&" : "?"}${flashQ}`
+              : `/?${sel}${flashQ}`;
+            try {
+              res.writeHead(303, { location: loc });
+              res.end();
+            } catch {
+              if (!res.headersSent) res.writeHead(400, { "content-type": "text/plain" });
+              res.end("bad redirect");
+            }
           });
           return;
         }
@@ -2597,7 +2633,7 @@ function runDashboard(port) {
         const taskMatch = url.pathname.match(/^\/task\/([^/]+)$/);
         if (taskMatch) {
           const html = taskPageHtml(
-            decodeURIComponent(taskMatch[1]),
+            safeDecode(taskMatch[1]),
             url.searchParams.get("flash"),
             proj
           );
@@ -2608,7 +2644,7 @@ function runDashboard(port) {
             );
           } else {
             res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-            res.end(html);
+            res.end(stampRender(html));
           }
           return;
         }
@@ -2619,7 +2655,7 @@ function runDashboard(port) {
         if (handoffMatch) {
           const hRaw = url.searchParams.get("h");
           const html = handoffPageHtml(
-            decodeURIComponent(handoffMatch[1]),
+            safeDecode(handoffMatch[1]),
             url.searchParams.get("flash"),
             proj,
             hRaw === null ? null : Number(hRaw)
@@ -2631,7 +2667,7 @@ function runDashboard(port) {
             );
           } else {
             res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-            res.end(html);
+            res.end(stampRender(html));
           }
           return;
         }
@@ -2641,7 +2677,7 @@ function runDashboard(port) {
         const historyMatch = url.pathname.match(/^\/history\/([^/]+)$/);
         if (historyMatch) {
           const html = historyPageHtml(
-            decodeURIComponent(historyMatch[1]),
+            safeDecode(historyMatch[1]),
             url.searchParams.get("flash"),
             proj
           );
@@ -2652,12 +2688,12 @@ function runDashboard(port) {
             );
           } else {
             res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-            res.end(html);
+            res.end(stampRender(html));
           }
           return;
         }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        res.end(dashboardHtml(url.searchParams.get("flash"), proj));
+        res.end(stampRender(dashboardHtml(url.searchParams.get("flash"), proj)));
       } catch (err) {
         // A render throw used to die here for real: the catch re-wrote 500
         // AFTER the 200's headers were already out (ERR_HTTP_HEADERS_SENT,

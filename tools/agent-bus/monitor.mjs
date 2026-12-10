@@ -88,7 +88,8 @@ export function monitorFindings(state, { now = Date.now() } = {}) {
     .filter((d) => Number.isFinite(d) && d >= 0)
     .sort((a, b) => a - b);
   if (durations.length >= RUN_MEDIAN_MIN_SAMPLES) {
-    const median = durations[Math.floor(durations.length / 2)];
+    const mid = durations.length >> 1;
+    const median = durations.length % 2 ? durations[mid] : (durations[mid - 1] + durations[mid]) / 2;
     const threshold = Math.max(RUN_OUTLIER_MULT * median, RUN_OUTLIER_FLOOR_MS);
     for (const t of state.tasks ?? []) {
       if (t.status !== "running") continue;

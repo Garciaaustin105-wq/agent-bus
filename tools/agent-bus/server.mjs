@@ -74,6 +74,7 @@ import {
 } from "./bench.mjs";
 import {
   addProject,
+  busDirForRoot,
   cleanName,
   cleanRoot,
   readRegistry,
@@ -158,10 +159,9 @@ function stateDir() {
   // Inside .git so it is never tracked or pushed — the same reason worktrees
   // share one bus — but a project with no .git gets a plain dot-directory
   // rather than a .git it does not own.
-  const gitDir = path.join(PROJECT_ROOT, ".git");
-  const dir = fs.existsSync(gitDir)
-    ? path.join(gitDir, "agent-bus")
-    : path.join(PROJECT_ROOT, ".agent-bus");
+  // busDirForRoot also follows a linked worktree's .git FILE to the main
+  // repository's .git, where every worktree's sessions share one bus.
+  const dir = busDirForRoot(PROJECT_ROOT);
   // Created on first WRITE (withState), not here: every MCP server start and
   // every read-only CLI call runs this, and making the folder here left an
   // empty .agent-bus in every non-git folder a session merely opened in.
@@ -1194,6 +1194,15 @@ function callTool(name, args) {
             if (state.lock?.holder === n) state.lock.holder = wanted;
           }
         }
+        // The tree lock this session holds under its previous name follows the
+        // new one; otherwise claim_tree refused it as "HELD by <old name>" and
+        // release_tree as "not yours" until the TTL ran out. Keyed on myName —
+        // the name this caller acts as right now — because the hub acts as
+        // several names from one process and must not move another's lock.
+        if (myName && myName !== wanted && state.lock?.holder === myName &&
+            state.agents[myName]?.sessionKey === SESSION_KEY) {
+          state.lock.holder = wanted;
+        }
         myName = wanted;
         state.agents[wanted] = {
           sessionKey: SESSION_KEY,
@@ -1531,9 +1540,11 @@ function callTool(name, args) {
         const since = Date.parse(state.agents[me]?.registeredAt ?? 0);
         const mine = state.messages.filter(
           (m) =>
-            (m.to === me || m.to === "all") &&
             m.from !== me &&
-            Date.parse(m.at) >= since
+            // The registration cut-off is for broadcasts: a newcomer should not
+            // inherit the whole backlog. A direct message names this agent, so
+            // re-registering (after a compaction or restart) must not hide it.
+            (m.to === me || (m.to === "all" && Date.parse(m.at) >= since))
         );
         const show = includeRead ? mine : mine.filter((m) => !m.readBy.includes(me));
         for (const m of mine) if (!m.readBy.includes(me)) m.readBy.push(me);
@@ -2166,12 +2177,19 @@ function callTool(name, args) {
         // deliberate: ids come from taskSeq, which only ever climbs, but a
         // hand-edited state could collide — and this prune must never be able
         // to drop a live task no matter what it is handed.
-        const finished = state.tasks.filter((t) => t.status !== "queued" && t.status !== "running");
+        // Only done and failed tasks are history. A draft is a brief still
+        // waiting on a person's apply — pruning it lost it with no record —
+        // and a finished task that an unfinished one depends on must stay,
+        // because unmetDeps reads a MISSING dependency as met: pruning a
+        // failed dependency silently unblocked its dependents.
+        const isHistory = (t) => t.status === "done" || t.status === "failed";
+        const neededBy = new Set(
+          state.tasks.filter((t) => !isHistory(t)).flatMap((t) => t.depends_on ?? []),
+        );
+        const finished = state.tasks.filter((t) => isHistory(t) && !neededBy.has(t.id));
         if (finished.length > 100) {
           const drop = new Set(finished.slice(0, finished.length - 100).map((t) => t.id));
-          state.tasks = state.tasks.filter(
-            (t) => !(drop.has(t.id) && t.status !== "queued" && t.status !== "running"),
-          );
+          state.tasks = state.tasks.filter((t) => !(drop.has(t.id) && isHistory(t)));
         }
         // §3 — answer "who gets this task" from the fleet's own record, but
         // ADVISE, never reassign: an unrunner_id'd task still goes to the
@@ -3056,15 +3074,17 @@ function runCli(argv) {
         let lane, title;
         const promptWords = [];
         let stage;
+        let runnerId;
         const restArgs = rest0;
         for (let i = 0; i < restArgs.length; i++) {
           if (restArgs[i] === "--stage") stage = restArgs[++i];
+          else if (restArgs[i] === "--runner") runnerId = restArgs[++i];
           else if (lane === undefined) lane = restArgs[i];
           else if (title === undefined) title = restArgs[i];
           else promptWords.push(restArgs[i]);
         }
         myName = process.env.AGENT_BUS_NAME || "cli";
-        return say(callTool("task_add", { lane, title, prompt: promptWords.join(" "), stage }));
+        return say(callTool("task_add", { lane, title, prompt: promptWords.join(" "), stage, runner_id: runnerId || null }));
       }
       case "work": {
         // Long-running, like dashboard.
@@ -3316,9 +3336,14 @@ function runCli(argv) {
       }
       case "claim": {
         const [name, target, ...v] = rest;
+        // --minutes N: the hub's project-space claim form sends its TTL this
+        // way; without it a 5-minute claim silently became the default 30.
+        let minutes;
+        const mi = v.indexOf("--minutes");
+        if (mi !== -1) { minutes = Number(v[mi + 1]); v.splice(mi, 2); }
         myName = name;
         registerCli(myName);
-        return say(callTool("claim_tree", { path: target, reason: v.join(" ") }));
+        return say(callTool("claim_tree", { path: target, reason: v.join(" "), ...(minutes ? { minutes } : {}) }));
       }
       case "release": {
         myName = rest[0];
@@ -3612,7 +3637,10 @@ const IS_MAIN = Boolean(
 );
 
 if (IS_MAIN && process.argv.length > 2) {
-  IS_CLI = true;
+  // `mcp` is the long-lived stdio server, not a one-shot: marking it CLI made
+  // every lock it took record holderPid null, so a crashed session's lock was
+  // freed only by its TTL. (`agent-bus init` writes `args: ["mcp"]`.)
+  IS_CLI = process.argv[2] !== "mcp";
   runCli(process.argv.slice(2));
   // Every verb here is one-shot and exits — except `dashboard`, which waits on
   // its child process, `open` (same child, plus a window), `mcp` (the stdio
@@ -3631,6 +3659,11 @@ function write(msg) {
 }
 
 function handle(req) {
+  // `null`, a number or an array parse fine as JSON; destructuring null threw
+  // outside the try below and killed the session's server.
+  if (!req || typeof req !== "object" || Array.isArray(req)) {
+    return write({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request: expected a JSON-RPC object" } });
+  }
   const { id, method, params } = req;
   // Notifications have no id and must not be answered.
   const isNotification = id === undefined || id === null;

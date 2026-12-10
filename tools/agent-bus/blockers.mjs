@@ -117,12 +117,12 @@ export function capableList(capabilities) {
  */
 export function pruneBlocks(blocks, maxResolved = 50, maxTotal = 100) {
   const list = blocks ?? [];
-  const open = list.filter((b) => b.status === "open");
+  // slice(-0) keeps EVERYTHING, so at 100 opens the old arithmetic kept every
+  // resolved entry too, and past 100 it sliced from the wrong end.
+  const open = list.filter((b) => b.status === "open").slice(-maxTotal);
   const resolved = list.filter((b) => b.status !== "open");
-  let kept = resolved.slice(-maxResolved);
-  if (open.length + kept.length > maxTotal) {
-    kept = kept.slice(-(maxTotal - open.length));
-  }
+  const room = Math.max(0, Math.min(maxResolved, maxTotal - open.length));
+  const kept = room > 0 ? resolved.slice(-room) : [];
   return [...open, ...kept];
 }
 

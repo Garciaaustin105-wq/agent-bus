@@ -107,12 +107,15 @@ export function buildLesson(key, note, project) {
       fix: scrub(miss[2] + (miss[3] ? " (caught by: " + miss[3] + ")" : "")),
     };
   }
-  const cut = Math.min(note.value.length, Math.ceil(note.value.length / 2));
+  // Scrub the WHOLE note, then split: a path or email straddling the halfway
+  // cut matched no rule in either half and reached the shareable lesson.
+  const whole = scrubToProblemShape(note.value, project);
+  const cut = Math.ceil(whole.length / 2);
   return {
     key: cleanKey,
-    problem: scrub(note.value.slice(0, cut)),
+    problem: whole.slice(0, cut).slice(0, MAX_FIELD_CHARS),
     cause: scrub("see problem — one install hit this; no cause was separated out"),
-    fix: scrub(note.value.slice(cut)),
+    fix: whole.slice(cut).slice(0, MAX_FIELD_CHARS),
   };
 }
 

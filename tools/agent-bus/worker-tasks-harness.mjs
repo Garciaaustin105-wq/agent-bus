@@ -214,6 +214,27 @@ check("finished tasks are pruned past 100 — the queue is a queue, not an archi
   assert.ok(s.tasks.some((t) => t.title === "new"), "the newly queued task survives the prune");
 });
 
+check("the prune keeps drafts and any finished task an unfinished one depends on", () => {
+  // A draft is a brief waiting on a person's apply; a missing dependency reads
+  // as MET, so pruning a failed dependency would unblock its dependents.
+  const at = (i) => new Date(Date.now() - (300 - i) * 1000).toISOString();
+  const s0 = readState();
+  s0.tasks = [
+    { id: "d1", lane: "build", title: "draft brief", prompt: "", status: "draft", by: "steward", at: at(0) },
+    { id: "f1", lane: "build", title: "failed dep", prompt: "", status: "failed", by: "cli", at: at(1) },
+    ...Array.from({ length: 101 }, (_, i) => ({
+      id: `h${i}`, lane: "build", title: `old ${i}`, prompt: "", status: "done", by: "cli", at: at(2 + i),
+    })),
+    { id: "w1", lane: "build", title: "waits on f1", prompt: "", status: "queued", depends_on: ["f1"], by: "cli", at: at(200) },
+  ];
+  fs.writeFileSync(path.join(HOME, ".agent-bus", "state.json"), JSON.stringify(s0));
+  asActor("adder", () => callTool("task_add", { lane: "build", title: "newer", prompt: "p" }));
+  const ids = readState().tasks.map((t) => t.id);
+  assert.ok(ids.includes("d1"), "the draft survives");
+  assert.ok(ids.includes("f1"), "the failed dependency survives while w1 waits on it");
+  assert.ok(!ids.includes("h0"), "the oldest done task is the one dropped");
+});
+
 check("registerCli refuses __proto__ — the dashboard's actor field is untrusted input", () => {
   // state.agents["__proto__"] = {...} sets the prototype instead of a
   // registration: the note never persists, stringify drops it, and no error

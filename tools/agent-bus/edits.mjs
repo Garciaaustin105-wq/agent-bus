@@ -150,6 +150,11 @@ export function applyEdits(src, edits) {
       return;
     }
 
+    if (e.find === "") {
+      // indexOf("", from) never returns -1, so the count below never ended.
+      problems.push({ id, why: "`find` is empty — name the exact text to replace" });
+      return;
+    }
     const find = toEol(e.find, eol);
     const replace = toEol(e.replace, eol);
 
