@@ -440,6 +440,108 @@ export function assess(scan, opts = {}) {
 }
 
 /**
+ * The Codex-rollout scanner (docs/cross-provider-token-watch.md, measured
+ * 2026-10-08 against this machine's ~24 real rollouts). Same contract as
+ * scanTranscript: contents in, scan shape out, no disk — the provider
+ * difference ends HERE, and watch()/assess()/compactionSavings() work on the
+ * result unmodified.
+ *
+ * Measured shape of a rollout line, all with top-level `type`:
+ *  - `session_meta` — first line, once; cwd/model_provider/originator. Not a
+ *    turn; the CALLER uses cwd for per-project attribution.
+ *  - `event_msg` with payload.type "token_count" — the per-turn usage:
+ *    payload.info.last_token_usage (per turn) and total_token_usage
+ *    (cumulative). Measured: early lines carry ZERO last usage with a
+ *    growing cumulative, later lines carry both — so the mapping handles
+ *    both, and never invents a turn out of a zero delta.
+ *  - No compaction markers exist in this format. compactions stays empty so
+ *    measuredBaseline/compactionSavings take the same double-gated curve-drop
+ *    inference unlabeled transcripts already take — the never-both rule holds.
+ *
+ * No byTool/files/images detail: the rollout does not address per-tool
+ * results, and D4 forbids mixing exact usage with length approximations. The
+ * exact numbers this scan reports are the only numbers it has.
+ */
+export function scanCodexTranscript(text) {
+  const s = {
+    turns: 0,
+    read: 0,
+    write: 0,
+    input: 0,
+    output: 0,
+    byTool: {},
+    images: { tok: 0, n: 0 },
+    texts: { tok: 0, n: 0 },
+    files: {},
+    curve: [],
+    compactions: [], // none in this format — curve-drop inference downstream
+    provider: "codex",
+    // Exact tokens the rollout reported ONLY as total_tokens, every per-field
+    // count zero — 42 of 53 rollouts measured on this machine (Codex Desktop,
+    // one usage line per session). Billed, so it is counted, but with no
+    // input/output split it joins no bucket, no turn and no curve (D4).
+    unsplit: 0,
+  };
+  // Measured 2026-12-10 over 53 rollouts / 335 usage lines on this machine:
+  // total_tokens == input_tokens + output_tokens on EVERY line, so
+  // cached_input_tokens and cache_write_input_tokens are PARTS of
+  // input_tokens and reasoning_output_tokens is PART of output_tokens (OpenAI's
+  // usage shape). Adding them again doubled the context curve — cached was
+  // non-zero on 332 of the 335 lines.
+  const turnFrom = (u) => {
+    const input = u.input_tokens || 0;
+    if (input <= 0) return false;
+    const cached = Math.min(u.cached_input_tokens || 0, input);
+    const written = Math.min(u.cache_write_input_tokens || 0, input - cached);
+    s.turns++;
+    s.read += cached;
+    s.write += written;
+    s.input += input - cached - written;
+    s.output += u.output_tokens || 0;
+    s.curve.push(input); // the whole prompt is the context this turn carried
+    return true;
+  };
+  const FIELDS = ["input_tokens", "cached_input_tokens", "cache_write_input_tokens", "output_tokens", "total_tokens"];
+  let prior = null; // the cumulative usage at the previous token_count line
+  for (const line of String(text ?? "").split("\n")) {
+    if (!line.trim()) continue;
+    let x;
+    try {
+      x = JSON.parse(line);
+    } catch {
+      continue; // a half-written tail is normal in a live rollout (same rule)
+    }
+    if (x?.type !== "event_msg" || x?.payload?.type !== "token_count") continue;
+    const info = x.payload.info ?? {};
+    const last = info.last_token_usage ?? {};
+    const total = info.total_token_usage ?? null;
+    // A repeated event: the cumulative did not move, so no new turn happened
+    // even though last_token_usage is filled in again (5 such lines measured).
+    if (total && prior && (total.total_tokens ?? 0) === (prior.total_tokens ?? 0)) continue;
+    if ((last.input_tokens || 0) > 0) {
+      turnFrom(last);
+    } else if (total) {
+      // The zero-last shape: the usage is the cumulative delta, field by
+      // field. With no prior line the cumulative counts from the session's
+      // start, which is exact for a total; a curve point is only taken when a
+      // prior exists, because a first cumulative input is not one turn's
+      // context.
+      const delta = {};
+      for (const f of FIELDS) delta[f] = Math.max(0, (total[f] || 0) - (prior?.[f] || 0));
+      if ((delta.input_tokens || 0) > 0) {
+        if (prior) turnFrom(delta);
+      } else {
+        s.unsplit += delta.total_tokens || 0;
+      }
+    }
+    // Track the cumulative on EVERY line: tracking it only on zero-last lines
+    // left it stale across a run of filled lines.
+    if (total) prior = total;
+  }
+  return s;
+}
+
+/**
  * Which sessions are worth telling somebody about right now, and which are not.
  *
  * The nudge (lane 2a) is three judgements, and all three are arithmetic, so

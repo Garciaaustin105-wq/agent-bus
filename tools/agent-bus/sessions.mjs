@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PROJECT_ROOT } from "./server.mjs";
-import { scanTranscript, watch } from "./token-watch.mjs";
+import { assess, scanTranscript, scanCodexTranscript, watch } from "./token-watch.mjs";
 
 /**
  * Claude Code stores transcripts in a directory named after the project root,
@@ -71,6 +71,83 @@ export function sessionDirsFor(root) {
  */
 export const LIVE_MS = 90 * 60 * 1000;
 
+/* ── the Codex store (docs/cross-provider-token-watch.md) ──────────────────
+ *
+ * The env seam mirrors AGENT_BUS_DOCS_DIR's shape: the harness points a test
+ * at a fixture directory without touching anyone's ~/.codex, and a machine
+ * without Codex simply has no dir — a fact (D3), not an error.
+ */
+const CODEX_SESSIONS_DIR = process.env.AGENT_BUS_CODEX_DIR
+  ? path.resolve(process.env.AGENT_BUS_CODEX_DIR)
+  : path.join(os.homedir(), ".codex", "sessions");
+const CODEX_ARCHIVED_DIR = path.join(path.dirname(CODEX_SESSIONS_DIR), "archived_sessions");
+
+/** Same fold as server.mjs uses for its path checks on Windows. */
+const foldPath = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+
+/**
+ * A Codex rollout belongs to the project its session_meta.cwd carried —
+ * measured 2026-10-08: this machine carries both C:\Windows\system32 and
+ * C:\Windows\System32 as cwds, which Windows counts as one project. Return
+ * the first line's payload, or null (unparseable, or no meta — a file we
+ * cannot attribute is a file we do NOT claim by guesswork).
+ */
+export function codexFileRoots(file) {
+  let firstLine = "";
+  try {
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(65536);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    firstLine = buf.subarray(0, n).toString("utf8").split("\n")[0];
+  } catch {
+    return null;
+  }
+  try {
+    const x = JSON.parse(firstLine);
+    const meta = x?.type === "session_meta" ? x.payload ?? {} : null;
+    const cwd = meta?.cwd ? path.resolve(meta.cwd) : null;
+    return cwd ? { cwd, provider: meta.model_provider || null, source: meta.originator || null } : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Codex rollouts under ~/.codex (real dir, or the env seam), attributed to a
+ * project root by the fold. sessions/** is walked year/month/day deep;
+ * archived_sessions is flat beside it.
+ */
+export function codexFilesFor(root) {
+  const match = foldPath(path.resolve(root));
+  // The project folder itself or anything inside it — a session in
+  // <root>/.claude/worktrees/<name> is this project's, the same rule
+  // sessionDirsFor applies to Claude transcripts. The separator keeps a
+  // sibling like <root>-2 out. (Measured: 4 of this machine's Codex rollouts
+  // ran in lowvoltage-app worktrees and were dropped by an exact match.)
+  const inRoot = (cwd) => cwd === match || cwd.startsWith(match.endsWith(path.sep) ? match : match + path.sep);
+  const out = [];
+  const list = (dir, deep) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return; // no Codex on this machine is a fact, not an error
+    }
+    for (const e of entries) {
+      const p = path.join(dir, e.name);
+      if (deep && e.isDirectory()) list(p, true);
+      else if (e.isFile() && e.name.endsWith(".jsonl")) {
+        const m = codexFileRoots(p);
+        if (m && inRoot(foldPath(m.cwd))) out.push(p);
+      }
+    }
+  };
+  list(CODEX_SESSIONS_DIR, true);
+  list(CODEX_ARCHIVED_DIR, false);
+  return out;
+}
+
 // The harness sets this small so a transcript written mid-suite is visible to
 // the next render without waiting out a 30 s cache.
 const TTL_MS = Number(process.env.AGENT_BUS_SESSION_TTL_MS) || 30_000;
@@ -112,11 +189,8 @@ export function readSessions({ force = false, ttlMs = TTL_MS, root = PROJECT_ROO
     missing = false;
     files.push(...listed);
   }
-  if (missing) {
-    const empty = { rows: [], baseline: null, totals: null, missing: true, dir };
-    cachedByDir.set(dir, { at: now, value: empty });
-    return empty;
-  }
+  // `missing` (no Claude session dir for this root) is honoured after both
+  // passes below — an early return here would drop the Codex rows entirely.
 
   for (const file of files) {
     let st;
@@ -141,15 +215,63 @@ export function readSessions({ force = false, ttlMs = TTL_MS, root = PROJECT_ROO
       scanCache.set(file, hit);
     }
     if (hit.scan.turns) {
-      sessions.push({ id: path.basename(file).slice(0, 8), idle: now - st.mtimeMs, scan: hit.scan });
+      sessions.push({ id: path.basename(file).slice(0, 8), idle: now - st.mtimeMs, scan: hit.scan, provider: "claude" });
     }
   }
+
+  // The Codex pass — docs/cross-provider-token-watch.md. Attribution is a
+  // first-line read (cheap); the scan is full-read, cached on mtime+size the
+  // same way. A rollout with nothing in its curve simply yields no row.
+  const rows = [];
+  for (const file of codexFilesFor(root)) {
+    let st;
+    try {
+      st = fs.statSync(file);
+    } catch {
+      continue;
+    }
+    const key = st.mtimeMs + ":" + st.size;
+    seen.add(file);
+    let hit = scanCache.get(file);
+    if (!hit || hit.key !== key) {
+      try {
+        hit = { key, scan: scanCodexTranscript(fs.readFileSync(file, "utf8")) };
+        scanCache.set(file, hit);
+      } catch {
+        continue;
+      }
+    }
+    if (hit.scan.turns || hit.scan.unsplit) {
+      rows.push({ id: path.basename(file).replace(/^rollout-/, "").slice(0, 8), idle: now - st.mtimeMs, scan: hit.scan, provider: "codex" });
+    }
+  }
+  sessions.push(...rows);
   // Forget only this directory's vanished files; other spaces keep their scans.
   for (const file of scanCache.keys()) {
     if (path.dirname(file) === dir && !seen.has(file)) scanCache.delete(file);
   }
 
-  const value = { ...watch(sessions), missing: false, dir };
+  // The old early return (no ~/.claude dir for this root at all) moved here, so
+  // a project that has only Codex rollouts is still measured instead of read
+  // as nothing: with codex rows present, `missing` stays true — the panels keep
+  // saying which store is missing (D3) — but the rows travel.
+  if (missing && !sessions.length) {
+    const empty = { rows: [], baseline: null, totals: null, missing: true, dir };
+    cachedByDir.set(dir, { at: now, value: empty });
+    return empty;
+  }
+
+  // `missing` stays the CLAUDE-side fact: a project with codex rollouts but no
+  // Claude dir still reports it, beside the rows it now carries.
+  const watched = watch(sessions);
+  // watch() keeps sessions that have turns. A total-only Codex rollout has
+  // none, but its tokens were billed: it still gets a row (the sessions list
+  // shows what it burned), assessed on its empty curve, which reads "ok".
+  // It stays out of totals, baseline and compaction maths: those need a split.
+  const unsplitOnly = sessions
+    .filter((x) => !x.scan.turns && x.scan.unsplit)
+    .map((x) => ({ ...x, assessment: assess(x.scan) }));
+  const value = { ...watched, rows: [...watched.rows, ...unsplitOnly], missing, dir };
   cachedByDir.set(dir, { at: now, value });
   return value;
 }

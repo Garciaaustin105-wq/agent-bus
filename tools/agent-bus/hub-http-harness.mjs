@@ -29,6 +29,10 @@ const freePort = await new Promise((resolve, reject) => {
 });
 
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-hub-http-"));
+// E3: the hub reads Codex rollouts from ~/.codex unless told otherwise. Point
+// it (and every child it spawns) at an empty dir so a test never reads, or
+// depends on, the real sessions on whatever machine runs it.
+process.env.AGENT_BUS_CODEX_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "agent-bus-hub-codex-"));
 const stateDir = path.join(HOME, ".git", "agent-bus");
 fs.mkdirSync(stateDir, { recursive: true });
 fs.writeFileSync(
@@ -692,7 +696,7 @@ await check("a fresh install with no records shows honest empty states — nothi
   const panel = (html.split("<h2>Tokens saved")[1] ?? "").split("<h2")[0];
   assert.ok(panel.includes("Sessions"), "the sessions section renders");
   assert.ok(
-    panel.includes("No Claude Code sessions measured for this project yet"),
+    panel.includes("No sessions measured for this project yet"),
     "no transcripts -> the fill-in note, not fabricated rows"
   );
   assert.ok(

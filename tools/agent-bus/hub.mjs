@@ -21,7 +21,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { LIVE_MS, readSessions } from "./sessions.mjs";
-import { compactionSavings } from "./token-watch.mjs";
+import { compactionSavings, watch } from "./token-watch.mjs";
 import { extractHistory, routingVerdicts } from "./routing.mjs";
 import { pathToFileURL } from "node:url";
 import {
@@ -1011,20 +1011,33 @@ function renderStatusHtml(state, opts = {}) {
     return hr < 48 ? hr + "h" : Math.round(hr / 24) + "d";
   };
 
+  // THE PROVIDER SPLIT (docs/cross-provider-token-watch.md). readSessions now
+  // reads Codex rollouts too; rows without a provider tag predate that pass
+  // and are Claude's. Every panel below computes against ONE provider — the
+  // two tools bill differently (cache ratios, reasoning tokens), and a blended
+  // number would be the fake-precision mistake this repo's rulebook exists to
+  // prevent. The context-budget panels are Claude panels and say so; the
+  // savings headline renders per provider, never as one sum.
+  const claudeRows = (tokens.rows ?? []).filter((r) => (r.provider ?? "claude") === "claude");
+  const codexRows = (tokens.rows ?? []).filter((r) => r.provider === "codex");
+  const claudeView = watch(claudeRows);
+  const codexView = watch(codexRows);
+
   // THE SAVINGS HEADLINE is compaction (request/saved-counter-final-shape,
   // the user's decisive reframing). What compacting saved: the context a
   // session dropped, times the turns the old context could still have fitted
   // under its limit before the next compaction, less the summary pass that
-  // re-read it once — see compactionSavings. Aligned to tokens.rows so the
-  // per-session rows can carry their own numbers.
-  const compaction = compactionSavings(
-    tokens.missing || !tokens.totals ? [] : tokens.rows.map((r) => r.scan)
-  );
-  const compactionBySession = (tokens.rows ?? [])
+  // re-read it once — see compactionSavings. Aligned to claudeView.rows so the
+  // per-session rows can carry their own numbers. Codex has no compaction
+  // labels, so its savings come from the same double-gated curve-drop
+  // inference — its own line, never added to Claude's.
+  const compaction = compactionSavings(claudeView.rows.map((r) => r.scan));
+  const compactionCodex = compactionSavings(codexView.rows.map((r) => r.scan));
+  const compactionBySession = claudeView.rows
     .map((r, i) => ({ id: r.id, idle: r.idle, ...compaction.per[i] }))
     .filter((x) => x.tokens > 0)
     .sort((a, b) => b.tokens - a.tokens);
-  const liveSaved = (tokens.rows ?? []).reduce(
+  const liveSaved = claudeView.rows.reduce(
     (a, r, i) => a + (r.idle < LIVE_MS ? (compaction.per[i]?.tokens || 0) : 0),
     0
   );
@@ -1040,9 +1053,14 @@ function renderStatusHtml(state, opts = {}) {
         ...readRegistry(DIR).filter((e) => path.resolve(e.root) !== path.resolve(PROJECT_ROOT)),
       ].map((s) => {
         const t = s.root === PROJECT_ROOT ? tokens : readSessions({ root: s.root });
+        // Claude rows only — the headline stays one tool's number; a space's
+        // codex savings render on that space's page, labelled there.
         const c = s.root === PROJECT_ROOT
           ? compaction
-          : compactionSavings(t.missing || !t.totals ? [] : t.rows.map((r) => r.scan));
+          : compactionSavings(
+              (t.missing ? [] : (t.rows ?? []).filter((r) => (r.provider ?? "claude") === "claude"))
+                .map((r) => r.scan)
+            );
         return { name: s.name, events: c.events, tokens: c.total };
       })
     : null;
@@ -1057,6 +1075,22 @@ function renderStatusHtml(state, opts = {}) {
   <p class="mut">Each space's sessions are listed on its own page.</p>`
     : "";
 
+  // The per-provider savings rows — spec "Renders". Only rendered when Codex
+  // rollouts exist for this project; before them, the page is exactly what it
+  // was. The headline above stays the Claude sum and the table makes that
+  // plain rather than leaving it to be guessed.
+  const providerSavingsHtml = codexRows.length
+    ? `<table class="tw" style="margin-top:8px">
+    <tr><th>provider</th><th class="num">compactions</th><th class="num">saved</th></tr>
+    <tr><td>claude</td><td class="num">${compaction.events}</td><td class="num">${compaction.total.toLocaleString()}</td></tr>
+    <tr><td>codex</td><td class="num">${compactionCodex.events}</td><td class="num">${compactionCodex.total.toLocaleString()}</td></tr>
+  </table>
+  <p class="mut">Per provider, never summed: the two tools bill differently
+    (cache ratios, reasoning tokens), and one blended number would say nothing
+    true about either. Codex labels no compactions — its count is inferred from
+    curve drops, same gates as the baseline.</p>`
+    : "";
+
   // THE SESSIONS LIST, inside the saved panel (request/all-sessions-in-saved).
   // Every session visible in one place: the cloud sessions are listed with
   // what they BURNED, read from the local transcripts by readSessions() —
@@ -1065,16 +1099,21 @@ function renderStatusHtml(state, opts = {}) {
   // and saved was not. A fresh install with no records gets honest empty
   // states, never a fabricated baseline.
   const sessionRows =
-    tokens.missing || !tokens.totals || !tokens.totals.turns
+    !(tokens.rows ?? []).length
       ? []
       : tokens.rows
           .slice()
           .sort((a, b) => a.idle - b.idle)
           .map((r) => {
             const s = r.scan ?? {};
+            // unsplit: Codex usage reported only as a total — billed all the same.
             const burned =
-              (s.read ?? 0) + (s.write ?? 0) + (s.input ?? 0) + (s.output ?? 0);
-            return `<tr><td>${esc(r.id)}${
+              (s.read ?? 0) + (s.write ?? 0) + (s.input ?? 0) + (s.output ?? 0) + (s.unsplit ?? 0);
+            // The chip says whose numbers these are — a counter that does not
+            // say where its numbers come from becomes one nobody trusts.
+            const chip =
+              r.provider === "codex" ? ' <span class="mutcell">codex</span>' : "";
+            return `<tr><td>${esc(r.id)}${chip}${
               r.idle < LIVE_MS ? ' <span class="mutcell">live</span>' : ""
             }</td>
         <td class="num mutcell">${esc(shortAgo(r.idle))} ago</td>
@@ -1082,15 +1121,17 @@ function renderStatusHtml(state, opts = {}) {
           });
 
   let costHtml;
-  if (tokens.missing || !tokens.totals || !tokens.totals.turns) {
+  // Claude panels and they say so (D4): the context budget never blends a
+  // provider that carries no per-file data into one with per-tool numbers.
+  if (tokens.missing || !claudeView.totals || !claudeView.totals.turns) {
     costHtml = `<p class="mut">No Claude Code transcripts for this project yet, so
       there is nothing measured to show. This panel fills in on its own.${lookedIn}</p>`;
   } else {
-    const T = tokens.totals;
+    const T = claudeView.totals;
     const all = T.read + T.write + T.input + T.output || 1;
-    const live = tokens.rows.filter((r) => r.idle < LIVE_MS);
+    const live = claudeView.rows.filter((r) => r.idle < LIVE_MS);
     const flagged = live.filter((r) => r.assessment.level !== "ok");
-    const bl = tokens.baseline;
+    const bl = claudeView.baseline;
 
     const costRows = flagged.length
       ? flagged
@@ -1116,7 +1157,7 @@ function renderStatusHtml(state, opts = {}) {
     costHtml = `
 <div class="grid2">
   <div class="card">
-    <b>Where it went — ${T.sessions} sessions, ${T.turns.toLocaleString()} turns</b>
+    <b>Where it went — Claude Code: ${T.sessions} sessions, ${T.turns.toLocaleString()} turns</b>
     <table class="tw">
       <tr><td>cache read <span class="mutcell">re-reading the conversation</span></td>
         <td class="num">${M(T.read)}</td><td class="num">${((100 * T.read) / all).toFixed(1)}%</td></tr>
@@ -1156,7 +1197,7 @@ function renderStatusHtml(state, opts = {}) {
 </div>
 
 <div class="card" style="margin-top:10px">
-  <b>Worth compacting now — ${flagged.length} of ${live.length} live ${live.length === 1 ? "session" : "sessions"}</b>
+  <b>Worth compacting now — ${flagged.length} of ${live.length} live ${live.length === 1 ? "Claude session" : "Claude sessions"}</b>
   <p class="mut">Break-even is how many more turns a session has to run before compacting
     now would have paid for itself: <code>context / (context − baseline)</code>, which is
     H1 and nothing else. Baseline ${bl ? bl.tokens.toLocaleString() : "—"} tok/turn —
@@ -1340,16 +1381,17 @@ ${costHtml}
     less the summary pass. Counted once per API message from the transcripts.
     Re-reads bill at about a tenth of fresh input.</div>
   ${bySpaceHtml}
+  ${providerSavingsHtml}
   ${
     liveSaved > 0
       ? `<div style="padding-top:6px">In sessions still running: <b>${liveSaved.toLocaleString()} tokens</b></div>`
       : ""
   }
   ${
-    tokens.missing || !tokens.totals
+    tokens.missing || !claudeRows.length
       ? `<p class="mut">No Claude Code transcripts for this project yet — the
-    count starts as sessions happen, and nothing is estimated to fill the
-    blank.${lookedIn}</p>`
+    count starts as sessions happen, and
+    nothing is estimated to fill the blank.${lookedIn}</p>`
       : compactionBySession.length
         ? `<table class="tw" style="margin-top:8px">
     <tr><th>session</th><th class="num">compactions</th><th class="num">saved</th></tr>
@@ -1360,8 +1402,8 @@ ${costHtml}
       )
       .join("")}</table>`
         : `<p class="mut">No compaction recorded in this project's transcripts yet —
-    the count starts the first time a session compacts, and nothing is
-    estimated to fill the blank.</p>`
+    the count starts the first time a session compacts, and
+    nothing is estimated to fill the blank.</p>`
   }
   <p class="mut">The board saves tokens a second way — a fresh agent reads a
     fact off the board instead of re-deriving it — but what re-derivation
@@ -1378,8 +1420,8 @@ ${costHtml}
       ? `<table class="tw">
     <tr><th>session</th><th class="num">last active</th><th class="num">burned (billed to you)</th></tr>
     ${sessionRows.join("")}</table>`
-      : `<p class="mut">No Claude Code sessions measured for this project yet —
-    the list fills in from the local transcripts as sessions happen, and
+      : `<p class="mut">No sessions measured for this project yet — the list
+    fills in from the local transcripts as sessions happen, and
     nothing is estimated to fill the blank.${lookedIn}</p>`
   }
 </div>

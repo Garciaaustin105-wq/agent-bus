@@ -133,3 +133,24 @@ stays scrubbed and human-gated for every provider.
 2. Every Codex-derived number on the hub is labelled provider `codex`, and
    nothing blends it with Claude's numbers.
 3. Gate stays green, 20 suites; token-watch-harness grows its fixture set.
+## Measured again, 2026-12-10 (when the scanner was finished)
+
+53 rollouts, 335 usage lines with a split, on this machine:
+
+- `total_tokens == input_tokens + output_tokens` on every line. So
+  `cached_input_tokens` and `cache_write_input_tokens` are parts of
+  `input_tokens`, and `reasoning_output_tokens` is part of `output_tokens`.
+  The first draft added them on top and nearly doubled the context curve
+  (cached was non-zero on 332 of 335 lines). The context of a turn is
+  `input_tokens`.
+- 5 lines repeat `last_token_usage` while the cumulative does not move: a
+  repeated event, not a turn. Skipped.
+- 42 of the 53 rollouts (Codex Desktop) carry ONE usage line with every field
+  zero except `total_tokens`. That total is exact and billed, so it is kept as
+  `unsplit`: it counts toward a session's burned tokens, but joins no bucket,
+  turn or curve (D4), and so never feeds the baseline or compaction maths.
+- A rollout whose `cwd` is inside the project (`<root>/.claude/worktrees/…`)
+  is the project's, the same rule the Claude side uses.
+
+Check: every rollout's counted tokens equal its own final `total_tokens`
+(40,215,821 of 40,215,821).
